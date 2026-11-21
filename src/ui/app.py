@@ -20,6 +20,7 @@ import json
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
 from src.agent.guardrails import validate_budget_bounds
 from src.backend.db import init_db, seed_suppliers_from_json
+from src.agent.orchestrator import answer_merchant_query
 
 # Page Configuration
 st.set_page_config(
@@ -50,6 +51,13 @@ if "pipeline_state" not in st.session_state:
     st.session_state.pipeline_state = None
 if "po_approved" not in st.session_state:
     st.session_state.po_approved = False
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = [
+        {
+            "role": "assistant",
+            "content": "👋 **Hello! I am your StockWise AI Assistant.**\n\nAsk me anything about your current inventory, supplier price comparisons, or why certain restock quantities were chosen!"
+        }
+    ]
 
 # ---------------------------------------------------------
 # Sidebar: Configuration & Data Ingestion
@@ -150,8 +158,12 @@ else:
     st.divider()
 
     # Tabs for structured review
-    tab1, tab2, tab3 = st.tabs(
-        ["📋 Purchase Order Approval (HITL)", "🔍 Demand & Deficit Analytics", "🏢 Supplier Sourcing & Terms"])
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📋 Purchase Order Approval (HITL)",
+        "🔍 Demand & Deficit Analytics",
+        "🏢 Supplier Sourcing & Terms",
+        "💬 Ask StockWise Copilot"
+    ])
 
     # ---------------- TAB 1: HUMAN-IN-THE-LOOP APPROVAL ----------------
     with tab1:
@@ -238,3 +250,32 @@ else:
                 st.markdown(f"- {term}")
         else:
             st.caption("Standard payment: Cash on delivery / 7-day credit for verified retail partners.")
+
+    # ---------------- TAB 4: INTERACTIVE CHATBOT ----------------
+    with tab4:
+        st.subheader("💬 StockWise Conversational Copilot")
+        st.caption("Ask questions about item velocities, vendor stockouts, or budget trade-offs.")
+
+        # Display chat messages from history
+        for message in st.session_state.chat_history:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+        # Chat Input
+        if user_query := st.chat_input("Ask a question about your inventory or replenishment plan..."):
+            # Display user message
+            st.session_state.chat_history.append({"role": "user", "content": user_query})
+            with st.chat_message("user"):
+                st.markdown(user_query)
+
+            # Generate assistant response
+            with st.chat_message("assistant"):
+                with st.spinner("Analyzing store context..."):
+                    bot_reply = answer_merchant_query(
+                        user_query=user_query,
+                        current_state=state,
+                        chat_history=st.session_state.chat_history
+                    )
+                    st.markdown(bot_reply)
+
+            st.session_state.chat_history.append({"role": "assistant", "content": bot_reply})
