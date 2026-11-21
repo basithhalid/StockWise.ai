@@ -1,0 +1,147 @@
+{
+  "suppliers": [
+    {
+      "supplier_id": "SUP-01",
+      "supplier_name": "Kumara Wholesale Distributors (Colombo)",
+      "delivery_days": [
+        "Tuesday",
+        "Friday"
+      ],
+      "lead_time_days": 2,
+      "items": {
+        "SKU-001": {
+          "unit_price_lkr": 1040.0,
+          "moq": 6,
+          "in_stock": false
+        },
+        "SKU-002": {
+          "unit_price_lkr": 255.0,
+          "moq": 10,
+          "in_stock": true
+        },
+        "SKU-003": {
+          "unit_price_lkr": 315.0,
+          "moq": 10,
+          "in_stock": true
+        },
+        "SKU-004": {
+          "unit_price_lkr": 1420.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-005": {
+          "unit_price_lkr": 410.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-006": {
+          "unit_price_lkr": 275.0,
+          "moq": 10,
+          "in_stock": true
+        },
+        "SKU-007": {
+          "unit_price_lkr": 135.0,
+          "moq": 12,
+          "in_stock": true
+        },
+        "SKU-008": {
+          "unit_price_lkr": 305.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-009": {
+          "unit_price_lkr": 205.0,
+          "moq": 6,
+          "in_stock": true
+        },
+        "SKU-010": {
+          "unit_price_lkr": 370.0,
+          "moq": 6,
+          "in_stock": true
+        },
+        "SKU-011": {
+          "unit_price_lkr": 510.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-012": {
+          "unit_price_lkr": 205.0,
+          "moq": 10,
+          "in_stock": true
+        }
+      }
+    },
+    {
+      "supplier_id": "SUP-02",
+      "supplier_name": "Pettah Central Commercial Traders",
+      "delivery_days": [
+        "Monday",
+        "Wednesday",
+        "Saturday"
+      ],
+      "lead_time_days": 1,
+      "items": {
+        "SKU-001": {
+          "unit_price_lkr": 1060.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-002": {
+          "unit_price_lkr": 260.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-003": {
+          "unit_price_lkr": 322.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-004": {
+          "unit_price_lkr": 1440.0,
+          "moq": 2,
+          "in_stock": true
+        },
+        "SKU-005": {
+          "unit_price_lkr": 418.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-006": {
+          "unit_price_lkr": 280.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-007": {
+          "unit_price_lkr": 138.0,
+          "moq": 6,
+          "in_stock": true
+        },
+        "SKU-008": {
+          "unit_price_lkr": 308.0,
+          "moq": 5,
+          "in_stock": true
+        },
+        "SKU-009": {
+          "unit_price_lkr": 210.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-010": {
+          "unit_price_lkr": 375.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-011": {
+          "unit_price_lkr": 515.0,
+          "moq": 4,
+          "in_stock": true
+        },
+        "SKU-012": {
+          "unit_price_lkr": 208.0,
+          "moq": 5,
+          "in_stock": true
+        }
+      }
+    }
+  ]
+}

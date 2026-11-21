@@ -1,0 +1,230 @@
+"""
+src/agent/graph.py
+LangGraph StateGraph orchestration pipeline with Human-in-the-Loop interrupts and adaptive replanning loops.
+"""
+
+import sys
+from pathlib import Path
+from typing import Literal, Dict, Any
+import pandas as pd
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+
+# ---------------------------------------------------------
+# Dynamic Path Resolution: Ensures imports work regardless of execution context
+# ---------------------------------------------------------
+CURRENT_DIR = Path(__file__).resolve().parent      # src/agent
+SRC_DIR = CURRENT_DIR.parent                      # src
+ROOT_DIR = SRC_DIR.parent                         # project root
+
+for p in [str(SRC_DIR), str(ROOT_DIR), str(CURRENT_DIR)]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+# ---------------------------------------------------------
+# Standardized Module Imports
+# ---------------------------------------------------------
+try:
+    from agent.state import RestockState
+    from agent.guardrails import validate_budget_bounds, sanitize_merchant_input
+except ImportError:
+    from state import RestockState
+    from guardrails import validate_budget_bounds, sanitize_merchant_input
+
+from forecasting.analyzer import calculate_inventory_deficits
+from forecasting.optimizer import optimize_purchasing_plan
+from backend.db import compare_suppliers_for_skus
+from backend.rag import SupplierRAG
+from backend.po_generator import generate_purchase_order_document
+
+try:
+    from agent.orchestrator import generate_tradeoff_rationale
+except ImportError:
+    try:
+        from orchestrator import generate_tradeoff_rationale
+    except ImportError:
+        def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_plan: dict) -> str:
+            spent = allocation_plan.get("total_spent_lkr", 0.0)
+            return f"Restock plan optimized within LKR {budget_lkr:,.2f} budget."
+
+
+# ---------------------------------------------------------
+# Graph Nodes
+# ---------------------------------------------------------
+
+def ingest_and_analyze_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 1: Enforces budget guardrails and deterministically calculates 7-day stock deficits.
+    """
+    # Guardrail check
+    valid_budget, err = validate_budget_bounds(state.budget_lkr)
+    if not valid_budget:
+        return {"error_message": err}
+
+    # Convert records to DataFrames
+    inv_df = pd.DataFrame(state.inventory_records)
+    sales_df = pd.DataFrame(state.sales_records)
+
+    # Compute exact replenishment deficits
+    deficits = calculate_inventory_deficits(
+        inventory_df=inv_df,
+        sales_df=sales_df,
+        horizon_days=state.planning_horizon_days
+    )
+    return {"deficits": deficits}
+
+
+def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 2: Fetches multi-vendor quotes from SQLite and semantic delivery terms from ChromaDB.
+    """
+    if not state.deficits:
+        return {"supplier_quotes": [], "supplier_pdf_terms": []}
+
+    sku_ids = [item["sku_id"] for item in state.deficits]
+    quotes = compare_suppliers_for_skus(sku_ids)
+
+    # Query ChromaDB RAG for vendor terms
+    rag = SupplierRAG()
+    pdf_terms = rag.query_terms("minimum order quantities delivery schedule payment terms", top_k=2)
+    term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
+
+    return {
+        "supplier_quotes": quotes,
+        "supplier_pdf_terms": term_snippets
+    }
+
+
+def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 3: Deterministic SciPy Knapsack Optimization strictly within available budget.
+    """
+    plan = optimize_purchasing_plan(
+        budget_lkr=state.budget_lkr,
+        deficits=state.deficits,
+        supplier_quotes=state.supplier_quotes
+    )
+    return {
+        "optimized_items": plan.get("items", []),
+        "total_allocated_cost": plan.get("total_spent_lkr", 0.0)
+    }
+
+
+def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 4: Gemini 1.5 Flash synthesizes supplier trade-offs and generates a draft PO.
+    """
+    allocation_plan = {
+        "items": state.optimized_items,
+        "total_spent_lkr": state.total_allocated_cost,
+        "budget_limit_lkr": state.budget_lkr,
+        "remaining_budget_lkr": round(state.budget_lkr - state.total_allocated_cost, 2)
+    }
+
+    # Generate explainable rationale
+    rationale = generate_tradeoff_rationale(
+        budget_lkr=state.budget_lkr,
+        deficits=state.deficits,
+        allocation_plan=allocation_plan
+    )
+
+    # Generate draft PO document
+    draft_po = generate_purchase_order_document(allocation_plan, rationale)
+
+    return {
+        "agent_rationale": rationale,
+        "final_purchase_order": draft_po
+    }
+
+
+def human_approval_gate_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 5: Human-in-the-Loop breakpoint. The graph pauses here for merchant sign-off.
+    """
+    return {}
+
+
+def export_order_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Step 6: Finalizes order status to APPROVED and produces final export.
+    """
+    po = state.final_purchase_order or {}
+    po["status"] = "APPROVED"
+    return {"final_purchase_order": po}
+
+
+def replan_node(state: RestockState) -> Dict[str, Any]:
+    """
+    Adaptive Replanning Node: Handles merchant modifications or budget adjustments.
+    """
+    sanitized_ok, clean_reason = sanitize_merchant_input(state.rejection_reason or "")
+    new_cycles = state.replanning_cycles + 1
+    return {
+        "replanning_cycles": new_cycles,
+        "rejection_reason": clean_reason if sanitized_ok else "Invalid feedback"
+    }
+
+
+# ---------------------------------------------------------
+# Conditional Edge Router
+# ---------------------------------------------------------
+
+def route_after_approval(state: RestockState) -> Literal["export_order", "replan", "end"]:
+    """
+    Routes the execution based on human approval state.
+    """
+    if state.is_approved:
+        return "export_order"
+    elif state.replanning_cycles < state.max_replanning_cycles:
+        return "replan"
+    return "end"
+
+
+# ---------------------------------------------------------
+# Graph Construction & Compilation
+# ---------------------------------------------------------
+
+def create_stockwise_pipeline(checkpointer=None):
+    """
+    Builds and compiles the complete LangGraph StateGraph with interrupt checkpoints.
+    """
+    workflow = StateGraph(RestockState)
+
+    # 1. Add all functional nodes
+    workflow.add_node("analyze_stock", ingest_and_analyze_node)
+    workflow.add_node("source_suppliers", source_suppliers_node)
+    workflow.add_node("optimize_budget", optimize_budget_node)
+    workflow.add_node("reason_and_draft", reason_and_draft_node)
+    workflow.add_node("human_approval_gate", human_approval_gate_node)
+    workflow.add_node("export_order", export_order_node)
+    workflow.add_node("replan", replan_node)
+
+    # 2. Add sequential execution edges
+    workflow.set_entry_point("analyze_stock")
+    workflow.add_edge("analyze_stock", "source_suppliers")
+    workflow.add_edge("source_suppliers", "optimize_budget")
+    workflow.add_edge("optimize_budget", "reason_and_draft")
+    workflow.add_edge("reason_and_draft", "human_approval_gate")
+
+    # 3. Add Human-in-the-Loop conditional edge
+    workflow.add_conditional_edges(
+        "human_approval_gate",
+        route_after_approval,
+        {
+            "export_order": "export_order",
+            "replan": "replan",
+            "end": END
+        }
+    )
+
+    # 4. Replanning loops back to supplier sourcing / knapsack optimization
+    workflow.add_edge("replan", "optimize_budget")
+    workflow.add_edge("export_order", END)
+
+    # 5. Compile with an interrupt before the approval gate
+    memory = checkpointer or MemorySaver()
+    app = workflow.compile(
+        checkpointer=memory,
+        interrupt_before=["human_approval_gate"]
+    )
+    return app
