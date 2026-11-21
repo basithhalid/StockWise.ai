@@ -1,0 +1,34 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Environment variables
+.env
+src/.env
+
+# Local databases & Vector stores
+*.db
+*.sqlite3
+chroma_db/
+stockwise.db
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Office lock files
+~$*.docx
+~$*.xlsx
+
+# Pytest & Cache
+.pytest_cache/
+.coverage
+htmlcov/
