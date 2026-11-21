@@ -8,27 +8,51 @@ import pandas as pd
 import numpy as np
 
 
-def compute_sales_velocity(sales_df: pd.DataFrame, days_window: int = 14) -> pd.DataFrame:
+def compute_sales_velocity(
+    sales_df: pd.DataFrame,
+    days_window: int = 14,
+    inventory_df: Optional[pd.DataFrame] = None
+) -> pd.DataFrame:
     """
     Computes daily average sales rate (velocity) and standard deviation per SKU.
     Dynamically bounds window if sales dataset has fewer days than days_window.
+    Supports both 'date' and 'sale_date' column names.
     """
     sales_df = sales_df.copy()
-    sales_df['sale_date'] = pd.to_datetime(sales_df['sale_date'])
-    max_date = sales_df['sale_date'].max()
-    min_date = sales_df['sale_date'].min()
+
+    # Normalize date column ('date' or 'sale_date')
+    date_col = 'sale_date' if 'sale_date' in sales_df.columns else 'date' if 'date' in sales_df.columns else None
+    if date_col is None:
+        raise KeyError("sales_df must contain either 'date' or 'sale_date' column.")
+
+    sales_df['parsed_date'] = pd.to_datetime(sales_df[date_col])
+    max_date = sales_df['parsed_date'].max()
+    min_date = sales_df['parsed_date'].min()
 
     # Calculate actual observed span in the dataset, capped at days_window
     observed_days = (max_date - min_date).days + 1 if pd.notnull(max_date) and pd.notnull(min_date) else 1
     effective_window = max(1, min(days_window, observed_days))
 
     cutoff_date = max_date - pd.Timedelta(days=days_window)
-    recent_sales = sales_df[sales_df['sale_date'] >= cutoff_date]
+    recent_sales = sales_df[sales_df['parsed_date'] >= cutoff_date].copy()
 
-    grouped = recent_sales.groupby(['sku_id', 'product_name']).agg(
+    # Calculate revenue if missing
+    if 'total_revenue_lkr' not in recent_sales.columns:
+        if inventory_df is not None and 'selling_price_lkr' in inventory_df.columns:
+            recent_sales = recent_sales.merge(inventory_df[['sku_id', 'selling_price_lkr']], on='sku_id', how='left')
+            recent_sales['total_revenue_lkr'] = recent_sales['units_sold'] * recent_sales['selling_price_lkr'].fillna(100.0)
+        else:
+            recent_sales['total_revenue_lkr'] = recent_sales['units_sold'] * 100.0
+
+    # Group by sku_id (and product_name if present)
+    group_cols = ['sku_id']
+    if 'product_name' in recent_sales.columns:
+        group_cols.append('product_name')
+
+    grouped = recent_sales.groupby(group_cols).agg(
         total_units_sold=('units_sold', 'sum'),
         total_revenue_lkr=('total_revenue_lkr', 'sum'),
-        active_days=('sale_date', 'nunique')
+        active_days=('parsed_date', 'nunique')
     ).reset_index()
 
     # Velocity = units sold / effective observed window
@@ -66,7 +90,7 @@ def calculate_inventory_deficits(
     Identifies items that will breach safety stock within horizon_days.
     Deficit = max(0, (safety_stock + projected_sales) - current_stock)
     """
-    velocity_df = compute_sales_velocity(sales_df)
+    velocity_df = compute_sales_velocity(sales_df, inventory_df=inventory_df)
     abc_df = classify_abc_inventory(velocity_df)
 
     merged = pd.merge(inventory_df, abc_df[['sku_id', 'daily_velocity', 'abc_tier']], on='sku_id', how='left')
@@ -90,18 +114,18 @@ def calculate_inventory_deficits(
 
         if net_needed > 0 or current_stock <= safety_stock:
             deficits.append({
-                "sku_id": row['sku_id'],
-                "product_name": row['product_name'],
-                "category": row['category'],
-                "current_stock": current_stock,
-                "min_safety_stock": safety_stock,
-                "daily_velocity": velocity,
-                "days_left": days_left,
-                "projected_7d_demand": round(projected_demand, 1),
-                "units_needed": net_needed,
-                "unit_cost_lkr": unit_cost,
-                "estimated_cost_lkr": round(net_needed * unit_cost, 2),
-                "abc_tier": row['abc_tier'],
+                "sku_id": str(row['sku_id']),
+                "product_name": str(row['product_name']),
+                "category": str(row['category']),
+                "current_stock": int(current_stock),
+                "min_safety_stock": int(safety_stock),
+                "daily_velocity": float(velocity),
+                "days_left": float(days_left),
+                "projected_7d_demand": float(round(projected_demand, 1)),
+                "units_needed": int(net_needed),
+                "unit_cost_lkr": float(unit_cost),
+                "estimated_cost_lkr": float(round(net_needed * unit_cost, 2)),
+                "abc_tier": str(row['abc_tier']),
                 "urgency": "CRITICAL" if current_stock == 0 or days_left <= 2 else "HIGH" if current_stock < safety_stock else "MEDIUM"
             })
 
