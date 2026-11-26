@@ -3,8 +3,31 @@ src/backend/po_generator.py
 Purchase Order generator: formats structured JSON, Markdown, and tabular outputs.
 """
 
-from typing import Dict, Any
+from typing import Dict, Any, List
 from datetime import datetime
+
+
+def _build_whatsapp_supplier_messages(
+    po_id: str, items: List[Dict[str, Any]]
+) -> List[Dict[str, str]]:
+    """Groups PO line items by supplier into copy-ready WhatsApp dispatch messages."""
+    grouped_wa: Dict[str, List[Dict[str, Any]]] = {}
+    for item in items:
+        sname = str(item.get("supplier_name", "Supplier"))
+        grouped_wa.setdefault(sname, []).append(item)
+
+    wa_messages: List[Dict[str, str]] = []
+    for sname, s_items in grouped_wa.items():
+        lines = [f"Hello {sname}, please confirm this StockWise AI order ({po_id}):"]
+        sub_total = 0.0
+        for it in s_items:
+            lines.append(
+                f"- {it['product_name']}: {it['units_ordered']} units @ LKR {it['unit_price_lkr']:,.2f}"
+            )
+            sub_total += float(it.get("total_cost_lkr", 0.0))
+        lines.append(f"Estimated Total: LKR {sub_total:,.2f}. Please reply to confirm delivery.")
+        wa_messages.append({"supplier_name": sname, "message": "\n".join(lines)})
+    return wa_messages
 
 
 def generate_purchase_order_document(
@@ -41,6 +64,7 @@ def generate_purchase_order_document(
         )
 
     markdown_content = "\n".join(md_lines)
+    wa_messages = _build_whatsapp_supplier_messages(po_id, items)
 
     return {
         "po_id": po_id,
@@ -51,5 +75,34 @@ def generate_purchase_order_document(
         "items": items,
         "rationale": rationale,
         "markdown_report": markdown_content,
+        "whatsapp_supplier_messages": wa_messages,
         "status": "PENDING_APPROVAL"
     }
+
+
+def generate_expiry_promo_whatsapp(expiry_alerts: List[Dict[str, Any]]) -> str:
+    """
+    Formats expiring-soon inventory alerts into a customer-facing WhatsApp clearance broadcast.
+    """
+    if not expiry_alerts:
+        return ""
+
+    promo_items = [
+        alert for alert in expiry_alerts
+        if int(alert.get("days_to_expiry", 1)) > 0 and int(alert.get("recommended_discount_pct", 0)) < 100
+    ]
+    if not promo_items:
+        return ""
+
+    lines = ["Fresh Clearance Deals Today! Limited stock available:"]
+    for alert in promo_items:
+        name = alert.get("product_name", "Item")
+        discount_pct = int(alert.get("recommended_discount_pct", 0))
+        discounted_price = float(alert.get("discounted_price_lkr", 0.0))
+        days_left = int(alert.get("days_to_expiry", 1))
+        lines.append(
+            f"- {name}: {discount_pct}% OFF -> Now LKR {discounted_price:,.2f} "
+            f"(valid for {days_left} day{'s' if days_left != 1 else ''})"
+        )
+    lines.append("Reply to this message to reserve yours before stocks run out!")
+    return "\n".join(lines)
