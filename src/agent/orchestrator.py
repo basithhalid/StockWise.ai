@@ -4,6 +4,7 @@ Google Gemini trade-off synthesis, tool orchestrator, and conversational retail 
 """
 
 import os
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
@@ -25,6 +26,16 @@ _VALID_GEMINI_MODELS = {
     "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
 }
+
+_RECEIPT_VERB_PATTERN = re.compile(
+    r"\b(?:receiv\w*|arriv\w*|deliver\w*|came\s+in|got\s+(?:(?:the|my)\s+)?order|stock(?:ed)?\s+in)\b",
+    re.IGNORECASE,
+)
+_RECEIPT_PO_PATTERN = re.compile(r"\b(PO-[0-9A-Za-z-]+)\b", re.IGNORECASE)
+_RECEIPT_LATEST_PATTERN = re.compile(
+    r"\b(?:latest|last|(?:most\s+)?recent)\s+(?:approved\s+)?order\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_llm_text(content: Any) -> str:
@@ -286,6 +297,151 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
     )
 
 
+def _safe_non_negative_int(value: Any) -> int:
+    """Coerces an integer-like value to a non-negative int, treating bool/None/invalid as 0."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _build_pending_receipt_items(
+    po_items: List[Dict[str, Any]],
+    inv_by_sku: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Aggregates PO line items by sku_id and computes current vs. projected stock."""
+    aggregated: Dict[str, Dict[str, Any]] = {}
+    for raw_item in po_items:
+        if not isinstance(raw_item, dict):
+            continue
+        sku_id = str(raw_item.get("sku_id") or "").strip()
+        if not sku_id:
+            continue
+        units_ordered = _safe_non_negative_int(raw_item.get("units_ordered", 0))
+        if sku_id not in aggregated:
+            inv_row = inv_by_sku.get(sku_id, {})
+            product_name = (
+                str(raw_item.get("product_name") or "").strip()
+                or str(inv_row.get("product_name") or "").strip()
+                or sku_id
+            )
+            current_stock = _safe_non_negative_int(inv_row.get("current_stock", 0))
+            aggregated[sku_id] = {
+                "sku_id": sku_id,
+                "product_name": product_name,
+                "units_ordered": units_ordered,
+                "current_stock": current_stock,
+                "sold_since_order": 0,
+                "received_qty": units_ordered,
+                "projected_stock": current_stock + units_ordered,
+            }
+        else:
+            entry = aggregated[sku_id]
+            entry["units_ordered"] += units_ordered
+            entry["received_qty"] = entry["units_ordered"]
+            entry["projected_stock"] = entry["current_stock"] + entry["received_qty"]
+    return list(aggregated.values())
+
+
+def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Detects deterministic PO receipt intent and builds a zero-token stock-update preview."""
+    text = str(message or "").strip()
+    if not text or not _RECEIPT_VERB_PATTERN.search(text):
+        return None
+
+    po_match = _RECEIPT_PO_PATTERN.search(text)
+    latest_match = _RECEIPT_LATEST_PATTERN.search(text)
+    if not po_match and not latest_match:
+        return None
+
+    try:
+        from src.backend.db import get_purchase_order, list_purchase_orders, list_inventory_items
+    except ImportError:
+        from backend.db import get_purchase_order, list_purchase_orders, list_inventory_items
+
+    if po_match:
+        requested_po_id = po_match.group(1).upper()
+        po = get_purchase_order(requested_po_id)
+        if po is None:
+            approved_po_ids = [
+                str(o.get("po_id"))
+                for o in list_purchase_orders()
+                if o.get("status") == "APPROVED" and o.get("po_id")
+            ]
+            available_note = (
+                f" Available **APPROVED** purchase orders: {', '.join(approved_po_ids[:5])}."
+                if approved_po_ids
+                else " There are currently no **APPROVED** purchase orders awaiting receipt."
+            )
+            return {
+                "reply": f"I could not find purchase order **{requested_po_id}**.{available_note}",
+                "pending_receipt": None,
+            }
+    else:
+        po = next((o for o in list_purchase_orders() if o.get("status") == "APPROVED"), None)
+        if po is None:
+            return {
+                "reply": "There are currently no **APPROVED** purchase orders awaiting receipt.",
+                "pending_receipt": None,
+            }
+
+    po_id = str(po.get("po_id") or "")
+    status = str(po.get("status") or "")
+    if status == "RECEIVED":
+        received_at = po.get("received_at") or "an earlier timestamp"
+        return {
+            "reply": (
+                f"Purchase order **{po_id}** was already marked as **RECEIVED** on **{received_at}**. "
+                "Inventory was not updated again to prevent double-counting."
+            ),
+            "pending_receipt": None,
+        }
+    if status != "APPROVED":
+        return {
+            "reply": (
+                f"Purchase order **{po_id}** currently has status **{status}** and cannot be marked as received. "
+                "Only **APPROVED** purchase orders can be received."
+            ),
+            "pending_receipt": None,
+        }
+
+    inv_rows = list_inventory_items()
+    if not inv_rows:
+        inv_rows = (state or {}).get("inventory_records") or []
+    inv_by_sku = {
+        str(row.get("sku_id") or "").strip(): row
+        for row in inv_rows
+        if isinstance(row, dict) and str(row.get("sku_id") or "").strip()
+    }
+
+    preview_items = _build_pending_receipt_items(po.get("items") or [], inv_by_sku)
+    created_at = str(po.get("created_at") or "")
+    lines = [
+        f"**Order Receipt Preview for {po_id}** (Status: APPROVED | Created: {created_at or 'N/A'}):",
+        "Review the stock impact below, adjust **Sold Since Order** or **Received Qty** if needed, and confirm to update live inventory:",
+    ]
+    for item in preview_items:
+        lines.append(
+            f"- **{item['product_name']} ({item['sku_id']})**: "
+            f"Current `{item['current_stock']}` + Ordered `{item['units_ordered']}` "
+            f"-> Projected **{item['projected_stock']}** units"
+        )
+    if not preview_items:
+        lines.append("- No line items found on this purchase order.")
+
+    return {
+        "reply": "\n".join(lines),
+        "pending_receipt": {
+            "po_id": po_id,
+            "status": "APPROVED",
+            "created_at": created_at,
+            "items": preview_items,
+        },
+    }
+
+
 def chat_with_stockwise_agent(
     message: str,
     state: Dict[str, Any],
@@ -312,6 +468,17 @@ def chat_with_stockwise_agent(
             "mode": "Guardrail Interceptor",
             "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "PRIVACY_SHIELD_MASKED",
             "masked_prompt_preview": "",
+        }
+
+    receipt_preview = _detect_and_build_receipt_preview(cleaned_or_err, state)
+    if receipt_preview is not None:
+        return {
+            "reply": receipt_preview["reply"],
+            "guardrail_triggered": False,
+            "mode": "Strict Offline Private Copilot" if strict_offline_mode else "Local Order Receipt Preview",
+            "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_RECEIPT_PREVIEW",
+            "masked_prompt_preview": "[LOCAL RECEIPT PREVIEW: 0 bytes sent to cloud LLM]",
+            "pending_receipt": receipt_preview["pending_receipt"],
         }
 
     if strict_offline_mode:
