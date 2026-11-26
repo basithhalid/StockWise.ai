@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from src.backend import db as db_mod
 from src.backend.db import (
     OrderConflictError,
     ensure_inventory_seeded,
@@ -391,3 +392,162 @@ def test_sync_inventory_from_records_invalid_and_empty_inputs(tmp_path):
 
     assert sync_inventory_from_records([], db_path=db_file) == 0
     assert list_inventory_items(db_path=db_file) == []
+
+
+def test_sales_seeding_sync_aggregation_and_source_tracking(tmp_path):
+    db_file = str(tmp_path / "sales_store.db")
+    sample_sales = str(ROOT_DIR / "data" / "sample_sales.csv")
+
+    db_mod.ensure_sales_seeded(sample_sales, db_path=db_file)
+    initial = db_mod.list_sales_records(db_path=db_file)
+    assert len(initial) > 0
+    assert db_mod.get_sales_source(db_path=db_file) == "sample"
+    assert [(r["date"], r["sku_id"]) for r in initial] == sorted(
+        (r["date"], r["sku_id"]) for r in initial
+    )
+
+    # Second seed call is a no-op when non-empty
+    db_mod.sync_sales_from_records(
+        [
+            {"date": "2026-11-26", "sku_id": "SKU-002", "units_sold": 3},
+            {"date": "2026-11-26", "sku_id": "SKU-002", "units_sold": 4},
+            {"date": "2026-11-25", "sku_id": "SKU-001", "units_sold": 2},
+        ],
+        db_path=db_file,
+        source="custom",
+    )
+    assert db_mod.get_sales_source(db_path=db_file) == "custom"
+    db_mod.ensure_sales_seeded(sample_sales, db_path=db_file)
+    rows = db_mod.list_sales_records(db_path=db_file)
+    assert rows == [
+        {"date": "2026-11-25", "sku_id": "SKU-001", "units_sold": 2},
+        {"date": "2026-11-26", "sku_id": "SKU-002", "units_sold": 7},
+    ]
+
+    with pytest.raises(ValueError):
+        db_mod.sync_sales_from_records(
+            [{"date": "", "sku_id": "SKU-001", "units_sold": 1}],
+            db_path=db_file,
+        )
+    with pytest.raises(ValueError):
+        db_mod.sync_sales_from_records(
+            [{"date": "2026-11-26", "sku_id": "SKU-001", "units_sold": -1}],
+            db_path=db_file,
+        )
+
+
+def test_receive_purchase_order_upserts_sales_records_and_rolls_back(tmp_path):
+    import sqlite3
+
+    db_file = str(tmp_path / "receipt_sales.db")
+    db_mod.sync_inventory_from_records(
+        [
+            {
+                "sku_id": "SKU-001",
+                "product_name": "Milk",
+                "category": "Dairy",
+                "current_stock": 10,
+                "min_safety_stock": 12,
+                "unit_cost_lkr": 1000.0,
+                "selling_price_lkr": 1150.0,
+                "expiry_date": "2027-01-01",
+            },
+            {
+                "sku_id": "SKU-002",
+                "product_name": "Sugar",
+                "category": "Staples",
+                "current_stock": 10,
+                "min_safety_stock": 20,
+                "unit_cost_lkr": 250.0,
+                "selling_price_lkr": 275.0,
+                "expiry_date": "2027-05-01",
+            },
+        ],
+        db_path=db_file,
+        source="custom",
+    )
+    db_mod.sync_sales_from_records(
+        [{"date": "2026-11-20", "sku_id": "SKU-001", "units_sold": 4}],
+        db_path=db_file,
+        source="custom",
+    )
+
+    po1 = {
+        "po_id": "PO-SALE-1",
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 5000.0,
+        "status": "APPROVED",
+        "rationale": "First PO",
+        "items": [
+            {"sku_id": "SKU-001", "product_name": "Milk", "units_ordered": 5},
+            {"sku_id": "SKU-002", "product_name": "Sugar", "units_ordered": 8},
+        ],
+    }
+    po2 = {
+        "po_id": "PO-SALE-2",
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 5000.0,
+        "status": "APPROVED",
+        "rationale": "Second PO same day",
+        "items": [{"sku_id": "SKU-001", "product_name": "Milk", "units_ordered": 4}],
+    }
+    db_mod.save_purchase_order(po1, db_path=db_file)
+    db_mod.save_purchase_order(po2, db_path=db_file)
+
+    r1 = db_mod.receive_purchase_order(
+        "PO-SALE-1",
+        adjustments=[
+            {"sku_id": "SKU-001", "sold_since_order": 3, "received_qty": 5},
+            {"sku_id": "SKU-002", "sold_since_order": 0, "received_qty": 8},
+        ],
+        db_path=db_file,
+    )
+    assert r1["sales_rows_written"] == 1
+    receipt_day = r1["received_at"][:10]
+    rows_after_1 = db_mod.list_sales_records(db_path=db_file)
+    assert rows_after_1 == [
+        {"date": "2026-11-20", "sku_id": "SKU-001", "units_sold": 4},
+        {"date": receipt_day, "sku_id": "SKU-001", "units_sold": 3},
+    ]
+
+    # Same-day second receipt increments units_sold cleanly
+    r2 = db_mod.receive_purchase_order(
+        "PO-SALE-2",
+        adjustments=[{"sku_id": "SKU-001", "sold_since_order": 2, "received_qty": 4}],
+        db_path=db_file,
+    )
+    assert r2["sales_rows_written"] == 1
+    rows_after_2 = db_mod.list_sales_records(db_path=db_file)
+    assert rows_after_2[-1] == {"date": receipt_day, "sku_id": "SKU-001", "units_sold": 5}
+
+    # Verify rollback undoes status, inventory, AND sales_records if an error occurs mid-transaction
+    po3 = {
+        "po_id": "PO-SALE-3",
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 1000.0,
+        "status": "APPROVED",
+        "rationale": "Rollback test",
+        "items": [{"sku_id": "SKU-001", "product_name": "Milk", "units_ordered": 2}],
+    }
+    db_mod.save_purchase_order(po3, db_path=db_file)
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER abort_sales_insert
+            BEFORE INSERT ON sales_records
+            WHEN NEW.sku_id = 'SKU-001' AND NEW.units_sold = 9
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated failure');
+            END;
+            """
+        )
+    before_inv = {r["sku_id"]: r["current_stock"] for r in db_mod.list_inventory_items(db_path=db_file)}
+    with pytest.raises(sqlite3.DatabaseError):
+        db_mod.receive_purchase_order(
+            "PO-SALE-3",
+            adjustments=[{"sku_id": "SKU-001", "sold_since_order": 9, "received_qty": 2}],
+            db_path=db_file,
+        )
+    assert db_mod.get_purchase_order("PO-SALE-3", db_path=db_file)["status"] == "APPROVED"
+    assert {r["sku_id"]: r["current_stock"] for r in db_mod.list_inventory_items(db_path=db_file)} == before_inv
+    assert db_mod.list_sales_records(db_path=db_file) == rows_after_2

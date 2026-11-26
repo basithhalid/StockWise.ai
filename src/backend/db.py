@@ -168,6 +168,21 @@ def init_db(db_path: Optional[str] = None):
                        );
                        """)
 
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS sales_records
+                       (
+                           date TEXT NOT NULL,
+                           sku_id TEXT NOT NULL,
+                           units_sold INTEGER NOT NULL CHECK(units_sold >= 0),
+                           PRIMARY KEY (date, sku_id)
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE INDEX IF NOT EXISTS idx_sales_records_date
+                       ON sales_records(date ASC, sku_id ASC);
+                       """)
+
         conn.commit()
 
 
@@ -315,34 +330,66 @@ def _parse_strict_non_negative_int(value: Any, field_name: str, sku_id: str) -> 
     return result
 
 
-def get_inventory_source(db_path: Optional[str] = None) -> Optional[str]:
-    """Returns the active inventory source ('sample' or 'custom'), or None if unset."""
+def _validate_source_label(source: str, label_kind: str) -> str:
+    """Validates and normalizes a data source label ('sample' or 'custom')."""
+    cleaned = str(source or "").strip().lower()
+    if cleaned not in {"sample", "custom"}:
+        raise ValueError(f"Invalid {label_kind} source: {source!r}")
+    return cleaned
+
+
+def _get_metadata_value(key: str, db_path: Optional[str] = None) -> Optional[str]:
+    """Fetches a string metadata value from app_metadata by key, or None if unset."""
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
         row = conn.execute(
-            "SELECT value FROM app_metadata WHERE key = 'inventory_source'"
+            "SELECT value FROM app_metadata WHERE key = ?",
+            (key,),
         ).fetchone()
         return str(row[0]) if row else None
 
 
-def set_inventory_source(source: str, db_path: Optional[str] = None) -> None:
-    """Persists the active inventory source ('sample' or 'custom') in app_metadata."""
-    cleaned = str(source or "").strip().lower()
-    if cleaned not in {"sample", "custom"}:
-        raise ValueError(f"Invalid inventory source: {source!r}")
+def _upsert_metadata_value(cursor: sqlite3.Cursor, key: str, value: str) -> None:
+    """Upserts a key/value pair into app_metadata using an open cursor."""
+    cursor.execute(
+        """
+        INSERT INTO app_metadata (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+
+
+def _set_metadata_source(key: str, source: str, label_kind: str, db_path: Optional[str] = None) -> None:
+    """Validates and persists a source label in app_metadata."""
+    cleaned = _validate_source_label(source, label_kind)
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
         with conn:
-            conn.execute(
-                """
-                INSERT INTO app_metadata (key, value)
-                VALUES ('inventory_source', ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (cleaned,),
-            )
+            _upsert_metadata_value(conn.cursor(), key, cleaned)
+
+
+def get_inventory_source(db_path: Optional[str] = None) -> Optional[str]:
+    """Returns the active inventory source ('sample' or 'custom'), or None if unset."""
+    return _get_metadata_value("inventory_source", db_path=db_path)
+
+
+def set_inventory_source(source: str, db_path: Optional[str] = None) -> None:
+    """Persists the active inventory source ('sample' or 'custom') in app_metadata."""
+    _set_metadata_source("inventory_source", source, "inventory", db_path=db_path)
+
+
+def get_sales_source(db_path: Optional[str] = None) -> Optional[str]:
+    """Returns the active sales source ('sample' or 'custom'), or None if unset."""
+    return _get_metadata_value("sales_source", db_path=db_path)
+
+
+def set_sales_source(source: str, db_path: Optional[str] = None) -> None:
+    """Persists the active sales source ('sample' or 'custom') in app_metadata."""
+    _set_metadata_source("sales_source", source, "sales", db_path=db_path)
 
 
 def sync_inventory_from_records(
@@ -351,11 +398,7 @@ def sync_inventory_from_records(
     source: Optional[str] = None,
 ) -> int:
     """Replaces all inventory_items rows atomically from sanitized inventory record dicts."""
-    normalized_source: Optional[str] = None
-    if source is not None:
-        normalized_source = str(source).strip().lower()
-        if normalized_source not in {"sample", "custom"}:
-            raise ValueError(f"Invalid inventory source: {source!r}")
+    normalized_source = _validate_source_label(source, "inventory") if source is not None else None
     now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sanitized_rows: List[Tuple[Any, ...]] = []
     for rec in records:
@@ -406,14 +449,7 @@ def sync_inventory_from_records(
                     sanitized_rows,
                 )
             if normalized_source is not None:
-                cursor.execute(
-                    """
-                    INSERT INTO app_metadata (key, value)
-                    VALUES ('inventory_source', ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                    """,
-                    (normalized_source,),
-                )
+                _upsert_metadata_value(cursor, "inventory_source", normalized_source)
     return len(sanitized_rows)
 
 
@@ -445,6 +481,95 @@ def list_inventory_items(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
                    expiry_date, updated_at
             FROM inventory_items
             ORDER BY sku_id ASC
+            """
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def sync_sales_from_records(
+    records: List[Dict[str, Any]],
+    db_path: Optional[str] = None,
+    source: Optional[str] = None,
+) -> int:
+    """Replaces all sales_records rows atomically, aggregating duplicate (date, sku_id) entries."""
+    normalized_source = _validate_source_label(source, "sales") if source is not None else None
+    aggregated: Dict[Tuple[str, str], int] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid sales record: {rec!r}")
+        raw_date = rec.get("date")
+        if isinstance(raw_date, bool):
+            raise ValueError(f"Invalid sales record date: {raw_date!r}")
+        date_str = _normalize_optional_text(raw_date)
+        if not date_str:
+            raise ValueError("Sales record missing required date.")
+        raw_sku = rec.get("sku_id")
+        if isinstance(raw_sku, bool):
+            raise ValueError(f"Invalid sales record sku_id: {raw_sku!r}")
+        sku_id = _normalize_optional_text(raw_sku)
+        if not sku_id:
+            raise ValueError("Sales record missing required sku_id.")
+        units_sold = _coerce_non_negative_int(
+            rec.get("units_sold"), "units_sold", f"{date_str}/{sku_id}"
+        )
+        key = (date_str, sku_id)
+        aggregated[key] = aggregated.get(key, 0) + units_sold
+
+    sorted_rows = [(d, s, aggregated[(d, s)]) for (d, s) in sorted(aggregated.keys())]
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM sales_records")
+            if sorted_rows:
+                cursor.executemany(
+                    """
+                    INSERT INTO sales_records (date, sku_id, units_sold)
+                    VALUES (?, ?, ?)
+                    """,
+                    sorted_rows,
+                )
+            if normalized_source is not None:
+                _upsert_metadata_value(cursor, "sales_source", normalized_source)
+    return len(sorted_rows)
+
+
+def ensure_sales_seeded(csv_path: str, db_path: Optional[str] = None) -> None:
+    """Initializes schema and seeds sales_records once from csv_path if the table is empty."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM sales_records").fetchone()[0]
+    if count == 0 and csv_path and os.path.exists(csv_path):
+        import pandas as pd
+
+        try:
+            from src.agent.guardrails import sanitize_csv_dataframe
+        except ImportError:
+            def sanitize_csv_dataframe(df):
+                return df
+
+        sales_df = sanitize_csv_dataframe(pd.read_csv(csv_path))
+        sync_sales_from_records(
+            sales_df.to_dict(orient="records"),
+            db_path=resolved_path,
+            source="sample",
+        )
+
+
+def list_sales_records(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Retrieves live sales records ordered by date ASC, sku_id ASC."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT date, sku_id, units_sold
+            FROM sales_records
+            ORDER BY date ASC, sku_id ASC
             """
         )
         return [dict(row) for row in cursor.fetchall()]
@@ -598,6 +723,7 @@ def receive_purchase_order(
             )
 
             received_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            receipt_date = received_at[:10]
             cursor.execute(
                 """
                 UPDATE purchase_orders
@@ -613,6 +739,7 @@ def receive_purchase_order(
 
             updated_items: List[Dict[str, Any]] = []
             skipped_skus: List[str] = []
+            sales_rows_written = 0
             for sku_id, units_ordered in aggregated_qty_by_sku.items():
                 sold_opt, recv_opt = adj_map.get(sku_id, (None, None))
                 sold_since_order = 0 if sold_opt is None else sold_opt
@@ -633,6 +760,16 @@ def receive_purchase_order(
                     "UPDATE inventory_items SET current_stock = ?, updated_at = ? WHERE sku_id = ?",
                     (after_stock, received_at, sku_id),
                 )
+                if sold_since_order > 0:
+                    cursor.execute(
+                        """
+                        INSERT INTO sales_records (date, sku_id, units_sold)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(date, sku_id) DO UPDATE SET units_sold = units_sold + excluded.units_sold
+                        """,
+                        (receipt_date, sku_id, sold_since_order),
+                    )
+                    sales_rows_written += 1
                 updated_items.append(
                     {
                         "sku_id": sku_id,
@@ -655,6 +792,7 @@ def receive_purchase_order(
         "received_at": received_at,
         "updated_items": updated_items,
         "skipped_skus": skipped_skus,
+        "sales_rows_written": sales_rows_written,
     }
 
 
