@@ -65,22 +65,19 @@ def init_db(db_path: str = DB_PATH):
     cursor.execute("""
                    CREATE TABLE IF NOT EXISTS purchase_orders
                    (
-                       po_id
-                       TEXT
-                       PRIMARY
-                       KEY,
-                       created_at
-                       TEXT,
-                       budget_lkr
-                       REAL,
-                       total_spent_lkr
-                       REAL,
-                       status
-                       TEXT,
-                       rationale
-                       TEXT
+                       po_id TEXT PRIMARY KEY,
+                       created_at TEXT,
+                       budget_lkr REAL,
+                       total_spent_lkr REAL,
+                       status TEXT,
+                       rationale TEXT,
+                       items_json TEXT
                    );
                    """)
+    try:
+        cursor.execute("ALTER TABLE purchase_orders ADD COLUMN items_json TEXT;")
+    except sqlite3.OperationalError:
+        pass
 
     conn.commit()
     conn.close()
@@ -165,5 +162,55 @@ def compare_suppliers_for_skus(sku_ids: List[str], db_path: str = DB_PATH) -> Li
 
     cursor.execute(query, sku_ids)
     rows = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def save_purchase_order(po_doc: Dict[str, Any], db_path: str = DB_PATH) -> None:
+    """Persists an approved Purchase Order to SQLite."""
+    init_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT OR REPLACE INTO purchase_orders
+            (po_id, created_at, budget_lkr, total_spent_lkr, status, rationale, items_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(po_doc.get("po_id", "")),
+            str(po_doc.get("created_at", "")),
+            float(po_doc.get("budget_limit_lkr", 0.0)),
+            float(po_doc.get("total_spent_lkr", 0.0)),
+            str(po_doc.get("status", "APPROVED")),
+            str(po_doc.get("rationale", "")),
+            json.dumps(po_doc.get("items", []))
+        )
+    )
+    conn.commit()
+    conn.close()
+
+
+def list_purchase_orders(limit: int = 20, db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+    """Retrieves saved Purchase Orders from SQLite ordered newest first."""
+    init_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT po_id, created_at, budget_lkr, total_spent_lkr, status, rationale, items_json
+        FROM purchase_orders
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (limit,)
+    )
+    rows = []
+    for row in cursor.fetchall():
+        d = dict(row)
+        raw_items = d.pop("items_json", None)
+        d["items"] = json.loads(raw_items) if raw_items else []
+        rows.append(d)
     conn.close()
     return rows

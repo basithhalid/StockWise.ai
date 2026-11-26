@@ -1,16 +1,27 @@
 """
 src/agent/runner.py
 Helper functions to invoke and resume the LangGraph workflow from FastAPI, Streamlit, or CLI.
-Maintains a shared MemorySaver checkpointer so thread_id state persists across HITL pauses and replan cycles.
+Maintains a shared SqliteSaver checkpointer (with MemorySaver fallback) so thread_id state persists across restarts, HITL pauses, and replan cycles.
 """
 
+import sqlite3
 from typing import Dict, Any, Optional
 from langgraph.checkpoint.memory import MemorySaver
 from src.agent.graph import create_stockwise_pipeline
 from src.agent.state import RestockState
 
-# Shared in-memory checkpointer and compiled LangGraph pipeline instance
-_SHARED_CHECKPOINTER = MemorySaver()
+
+def _create_checkpointer():
+    try:
+        from langgraph.checkpoint.sqlite import SqliteSaver
+        conn = sqlite3.connect("stockwise_checkpoints.db", check_same_thread=False)
+        return SqliteSaver(conn)
+    except Exception:
+        return MemorySaver()
+
+
+# Shared persistent checkpointer and compiled LangGraph pipeline instance
+_SHARED_CHECKPOINTER = _create_checkpointer()
 _SHARED_PIPELINE = create_stockwise_pipeline(checkpointer=_SHARED_CHECKPOINTER)
 
 

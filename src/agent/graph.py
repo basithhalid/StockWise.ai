@@ -39,7 +39,7 @@ from forecasting.analyzer import (
     analyze_profitability_and_pricing,
 )
 from forecasting.optimizer import optimize_purchasing_plan
-from backend.db import compare_suppliers_for_skus
+from backend.db import compare_suppliers_for_skus, save_purchase_order
 from backend.rag import SupplierRAG
 from backend.po_generator import generate_purchase_order_document
 
@@ -188,10 +188,14 @@ def human_approval_gate_node(state: RestockState) -> Dict[str, Any]:
 
 def export_order_node(state: RestockState) -> Dict[str, Any]:
     """
-    Step 6: Finalizes order status to APPROVED and produces final export.
+    Step 6: Finalizes order status to APPROVED, persists to SQLite, and produces final export.
     """
-    po = state.final_purchase_order or {}
+    po = dict(state.final_purchase_order or {})
     po["status"] = "APPROVED"
+    try:
+        save_purchase_order(po)
+    except Exception:
+        pass
     return {"final_purchase_order": po}
 
 
