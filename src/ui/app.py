@@ -141,7 +141,7 @@ else:
     allocated_items = state.get("optimized_items", [])
     total_spent = state.get("total_allocated_cost", 0.0)
     rationale = state.get("agent_rationale", "")
-    po_draft = state.get("final_purchase_order", {})
+    po_draft = state.get("final_purchase_order") or {}
 
     # 4 Simple Summary Metrics
     col1, col2, col3, col4 = st.columns(4)
@@ -198,56 +198,58 @@ else:
                 for item in allocated_items
             ]
             st.dataframe(pd.DataFrame(po_rows), use_container_width=True, hide_index=True)
+        else:
+            st.info("No items selected for this order.")
 
-            audit_report = state.get("audit_report") or po_draft.get("audit_report") or {}
-            audit_status = audit_report.get("status")
-            audit_checks = audit_report.get("checks") or []
-            if audit_status == "CRITICAL_FLAGS":
-                details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
-                st.error(f"🚨 **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
-            elif audit_status == "WARNINGS":
-                details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
-                st.warning(f"⚠️ **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
-            elif audit_status == "CLEAN":
-                st.success("✅ **Pre-Approval PO Self-Audit: CLEAN** — all deterministic safety checks passed.")
+        audit_report = state.get("audit_report") or po_draft.get("audit_report") or {}
+        audit_status = audit_report.get("status")
+        audit_checks = audit_report.get("checks") or []
+        if audit_status == "CRITICAL_FLAGS":
+            details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
+            st.error(f"🚨 **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+        elif audit_status == "WARNINGS":
+            details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
+            st.warning(f"⚠️ **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+        elif audit_status == "CLEAN":
+            st.success("✅ **Pre-Approval PO Self-Audit: CLEAN** — all deterministic safety checks passed.")
 
-            col_app, col_mod = st.columns(2)
-            with col_app:
-                if st.button("✅ Approve Order", type="primary", use_container_width=True):
-                    final_state = resume_pipeline_with_approval(approved=True, thread_id="streamlit_user_session")
-                    st.session_state.pipeline_state = final_state
-                    st.session_state.po_approved = True
-                    st.success("🎉 Order Approved!")
+        col_app, col_mod = st.columns(2)
+        with col_app:
+            if st.button("✅ Approve Order", type="primary", use_container_width=True, disabled=not allocated_items):
+                final_state = resume_pipeline_with_approval(approved=True, thread_id="streamlit_user_session")
+                st.session_state.pipeline_state = final_state
+                st.session_state.po_approved = True
+                st.success("🎉 Order Approved!")
 
-            with col_mod:
-                replan_note = st.text_input("Want to change something?", placeholder="e.g. Add more Dhal, reduce Flour")
-                save_as_rule = st.checkbox("Save as standing rule", key="st_save_as_rule")
-                if st.button("🔄 Update My Order", use_container_width=True):
-                    if replan_note:
-                        replan_state = resume_pipeline_with_approval(
-                            approved=False,
-                            rejection_reason=replan_note,
-                            thread_id="streamlit_user_session",
-                            save_as_rule=save_as_rule,
-                        )
-                        st.session_state.pipeline_state = replan_state
-                        st.rerun()
-                    else:
-                        st.warning("Please type what you want to change first.")
+        with col_mod:
+            replan_note = st.text_input("Want to change something?", placeholder="e.g. Add more Dhal, reduce Flour")
+            save_as_rule = st.checkbox("Save as standing rule", key="st_save_as_rule")
+            if st.button("🔄 Update My Order", use_container_width=True):
+                if replan_note:
+                    replan_state = resume_pipeline_with_approval(
+                        approved=False,
+                        rejection_reason=replan_note,
+                        thread_id="streamlit_user_session",
+                        save_as_rule=save_as_rule,
+                    )
+                    st.session_state.pipeline_state = replan_state
+                    st.rerun()
+                else:
+                    st.warning("Please type what you want to change first.")
 
-            if st.session_state.po_approved or po_draft.get("status") == "APPROVED":
-                st.download_button(
-                    "📥 Download Approved Order",
-                    data=po_draft.get("markdown_report", ""),
-                    file_name=f"{po_draft.get('po_id', 'Order')}.md",
-                    mime="text/markdown"
-                )
-                wa_msgs = po_draft.get("whatsapp_supplier_messages", [])
-                if wa_msgs:
-                    with st.expander("📱 WhatsApp Supplier Orders (Ready to Copy)"):
-                        for wm in wa_msgs:
-                            st.markdown(f"**{wm['supplier_name']}**")
-                            st.code(wm["message"], language=None)
+        if st.session_state.po_approved or po_draft.get("status") == "APPROVED":
+            st.download_button(
+                "📥 Download Approved Order",
+                data=po_draft.get("markdown_report", ""),
+                file_name=f"{po_draft.get('po_id', 'Order')}.md",
+                mime="text/markdown"
+            )
+            wa_msgs = po_draft.get("whatsapp_supplier_messages", [])
+            if wa_msgs:
+                with st.expander("📱 WhatsApp Supplier Orders (Ready to Copy)"):
+                    for wm in wa_msgs:
+                        st.markdown(f"**{wm['supplier_name']}**")
+                        st.code(wm["message"], language=None)
 
         with st.expander("⚖️ Standing Merchant Rules"):
             rules = list_merchant_rules(enabled_only=False)
@@ -380,7 +382,7 @@ else:
                 rng = d.get("projected_7d_range") or {}
                 rng_label = (
                     f"{rng['min']}–{rng['max']} units"
-                    if "min" in rng and "max" in rng
+                    if rng.get("min") is not None and rng.get("max") is not None
                     else "—"
                 )
                 def_rows.append({

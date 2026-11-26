@@ -3,6 +3,7 @@ src/agent/po_audit.py
 Deterministic, zero-LLM pre-approval self-audit for draft Purchase Orders.
 """
 
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -13,19 +14,21 @@ _RATIONALE_SPEND_PATTERN = re.compile(
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
     except (TypeError, ValueError):
         return default
 
 
 def _to_int(value: Any, default: int) -> int:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
-        return int(value)
+        parsed = float(value)
+        return int(parsed) if math.isfinite(parsed) else default
     except (TypeError, ValueError):
         return default
 

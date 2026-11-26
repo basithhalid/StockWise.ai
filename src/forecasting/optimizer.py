@@ -203,7 +203,7 @@ def extract_standing_rules_from_feedback(
             continue
 
         cap_match = re.search(
-            r"\b(?:cap|limit|max|maximum|no\s+more\s+than)\b.*?(?<!-)\b(\d+)\b(?!-)",
+            r"\b(?:cap|limit|max(?:imum)?|no\s+more\s+than|at\s+most)\b.*?(?<!-)\b(\d+)\b(?!-)",
             clause,
         )
         cap_qty: Optional[int] = int(cap_match.group(1)) if cap_match else None
@@ -269,10 +269,11 @@ def _apply_feedback_constraints(
     tokens = _build_product_tokens(product_name, sku_id)
     clauses = _split_feedback_clauses(feedback)
     sup_list = suppliers or []
-    boost_verbs = ("add", "more", "prioritize", "increase", "include", "prefer", "focus", "extra", "boost", "buy", "plus")
-    reduce_verbs = ("reduce", "less", "cut", "lower", "decrease", "minus", "subtract", "drop", "trim")
-    set_verbs = ("set", "make", "limit", "cap", "only", "exactly")
-    remove_verbs = ("remove", "exclude", "skip", "no ", "without", "cancel", "zero", "never order", "block")
+    remove_pattern = r"\b(?:remove|exclude|skip|no|without|cancel|zero|never\s+order|block)\b"
+    cap_pattern = r"\b(?:no\s+more\s+than|max(?:imum)?|cap|limit|at\s+most)\b"
+    reduce_pattern = r"\b(?:reduce|less|cut|lower|decrease|minus|subtract|drop|trim)\b"
+    set_pattern = r"\b(?:set|make|only|exactly)\b"
+    boost_pattern = r"\b(?:add|more|prioritize|increase|include|prefer|focus|extra|boost|buy|plus)\b"
 
     weight = base_weight
     min_units = 0
@@ -291,11 +292,15 @@ def _apply_feedback_constraints(
         num_val = int(num_match.group(1)) if num_match else None
 
         # 1. Complete removal ('remove sugar', 'never order sugar', 'block sugar', '0 sugar')
-        if any(v in clause for v in remove_verbs) and (num_val is None or num_val == 0):
+        if re.search(remove_pattern, clause) and (num_val is None or num_val == 0):
             return weight * 0.01, 0, 0
 
-        # 2. Reduction ('reduce white sugar by 2 units' or 'reduce wheat flour')
-        if any(v in clause for v in reduce_verbs):
+        # 2. Explicit upper-bound cap ('no more than 8 sugar', 'max 8 sugar', 'cap sugar at 8', 'at most 8 sugar')
+        if re.search(cap_pattern, clause) and num_val is not None:
+            return weight, 0, min(base_max_units, num_val)
+
+        # 3. Reduction ('reduce white sugar by 2 units' or 'reduce wheat flour')
+        if re.search(reduce_pattern, clause):
             if num_val is not None:
                 # Exact unit reduction from the currently ordered quantity
                 target_qty = max(0, ref_qty - num_val)
@@ -306,12 +311,12 @@ def _apply_feedback_constraints(
                 target_qty = max(0, int(ref_qty * 0.5)) if current_ordered_qty > 0 else max(1, int(base_max_units * 0.35))
                 return weight * 0.25, 0, target_qty
 
-        # 3. Exact target ('set sugar to 40 units' or 'only 10 sugar')
-        if any(v in clause for v in set_verbs) and num_val is not None:
+        # 4. Exact target ('set sugar to 40 units' or 'only 10 sugar')
+        if re.search(set_pattern, clause) and num_val is not None:
             return weight * 8.0, 0, num_val
 
-        # 4. Addition / Priority Boost ('add 5 units of dhal', 'increase dhal by 3', or 'add more dhal')
-        if any(v in clause for v in boost_verbs):
+        # 5. Addition / Priority Boost ('add 5 units of dhal', 'increase dhal by 3', or 'add more dhal')
+        if re.search(boost_pattern, clause):
             if num_val is not None:
                 # If 'to N' was phrased as 'increase dhal to 20', set target to N; if 'by N' or 'add N', add N to current_ordered_qty
                 if re.search(r"\bto\s+" + str(num_val) + r"\b", clause):
@@ -445,6 +450,9 @@ def optimize_purchasing_plan(
             suppliers=suppliers,
         )
 
+        if adj_max_units <= 0:
+            continue
+
         if rule and rule.get("max_order_qty") is not None:
             cap_qty = int(rule["max_order_qty"])
             if feedback_targeted:
@@ -460,9 +468,6 @@ def optimize_purchasing_plan(
                     "action": "max_order_qty",
                     "detail": f"Capped max units at {cap_qty}",
                 })
-
-        if adj_max_units <= 0:
-            continue
 
         sorted_quotes = sorted(quotes, key=lambda x: x["unit_price_lkr"])
         allow_moq_override = bool(has_explicit_feedback and adj_weight != weight)
@@ -528,7 +533,7 @@ def optimize_purchasing_plan(
         if item.get("confidence_level") is not None:
             cand_entry["confidence_level"] = str(item["confidence_level"])
         if item.get("projected_7d_range") is not None:
-            cand_entry["projected_7d_range"] = item["projected_7d_range"]
+            cand_entry["projected_7d_range"] = dict(item["projected_7d_range"])
         candidates.append(cand_entry)
 
     if not candidates:
@@ -611,9 +616,11 @@ def optimize_purchasing_plan(
                     "supplier_name": str(cand["supplier_name"]),
                     "moq": int(cand["moq"])
                 }
-                for conf_key in ("confidence_score", "confidence_level", "projected_7d_range"):
+                for conf_key in ("confidence_score", "confidence_level"):
                     if conf_key in cand:
                         alloc_entry[conf_key] = cand[conf_key]
+                if "projected_7d_range" in cand:
+                    alloc_entry["projected_7d_range"] = dict(cand["projected_7d_range"])
                 allocated_items.append(alloc_entry)
 
     return {

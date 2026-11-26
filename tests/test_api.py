@@ -500,6 +500,7 @@ def test_api_rules_crud_decision_save_audit_and_confidence():
     assert client.get("/api/rules").json()["rules"] == []
     assert client.post("/api/rules", json={"sku_id": "   "}).status_code == 422
     assert client.post("/api/rules", json={"sku_id": "SKU-002", "max_order_qty": 0}).status_code == 422
+    assert client.post("/api/rules", json={"sku_id": "SKU-002", "max_order_qty": True}).status_code == 422
     bad_sup = client.post(
         "/api/rules",
         json={"sku_id": "SKU-002", "preferred_supplier_id": "SUP-01", "blocked_supplier_id": "SUP-01"},

@@ -264,7 +264,9 @@ function renderConfidenceBadge(level, score) {
       ? "bg-emerald-100 text-emerald-800"
       : norm === "MEDIUM"
       ? "bg-amber-100 text-amber-800"
-      : "bg-rose-100 text-rose-800";
+      : norm === "LOW"
+      ? "bg-rose-100 text-rose-800"
+      : "bg-slate-100 text-slate-600";
   const pctText = score !== undefined && score !== null ? ` ${Number(score)}%` : "";
   return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${style}">${escapedUserText(norm)}${escapedUserText(pctText)}</span>`;
 }
@@ -443,9 +445,9 @@ function renderDashboard(state) {
           d.urgency === "CRITICAL"
             ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">Urgent</span>`
             : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700">Low Stock</span>`;
-        const rng = d.projected_7d_range || {};
+        const rng = d.projected_7d_range;
         const rangeText =
-          rng.min !== undefined && rng.max !== undefined
+          rng && rng.min != null && rng.max != null
             ? `${Number(rng.min)}–${Number(rng.max)} units`
             : "—";
         const confBadge = renderConfidenceBadge(d.confidence_level || "N/A", d.confidence_score);
@@ -850,6 +852,7 @@ async function loadMerchantRules() {
   if (!tbody) return;
   try {
     const res = await fetch("/api/rules");
+    if (!res.ok) throw new Error("Failed to load rules");
     const data = await res.json();
     const rules = data.rules || [];
     if (rules.length === 0) {

@@ -330,3 +330,74 @@ def test_fix_round_1_extraction_and_optimizer_edge_cases():
     assert len(fb_plan["items"]) == 1
     assert fb_plan["items"][0]["supplier_id"] == "SUP-01"
     assert fb_plan["items"][0]["units_ordered"] == 4
+
+
+def test_cap_phrasing_no_more_than_and_removed_sku_applied_rules_and_range_copy():
+    deficits = [
+        {
+            "sku_id": "SKU-001",
+            "product_name": "Anchor Full Cream Milk Powder 400g",
+            "units_needed": 15,
+            "abc_tier": "A",
+            "urgency": "CRITICAL",
+            "projected_7d_range": {"min": 10.0, "max": 18.0},
+        },
+        {
+            "sku_id": "SKU-002",
+            "product_name": "White Sugar 1kg",
+            "units_needed": 15,
+            "abc_tier": "A",
+            "urgency": "HIGH",
+        },
+    ]
+    quotes = [
+        {"sku_id": "SKU-001", "supplier_id": "SUP-02", "supplier_name": "Pettah Central", "unit_price_lkr": 1060.0, "moq": 4, "in_stock": True},
+        {"sku_id": "SKU-002", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 255.0, "moq": 5, "in_stock": True},
+    ]
+    prev_alloc = [{"sku_id": "SKU-001", "units_ordered": 10}]
+
+    # "no more than 8 Anchor Milk" must cap at <= 8 (NOT 10 + 8 = 18), both with and without standing rule
+    for rules in (None, [{"sku_id": "SKU-001", "max_order_qty": 8, "enabled": True}]):
+        plan = optimize_purchasing_plan(
+            budget_lkr=30000.0,
+            deficits=deficits,
+            supplier_quotes=quotes,
+            merchant_feedback="no more than 8 Anchor Milk",
+            previous_allocations=prev_alloc,
+            merchant_rules=rules,
+        )
+        milk_items = [it for it in plan["items"] if it["sku_id"] == "SKU-001"]
+        assert len(milk_items) == 1
+        assert milk_items[0]["units_ordered"] <= 8
+
+    # "max 6 Anchor Milk" and "at most 6 Anchor Milk" also cap cleanly
+    for phrase in ("max 6 Anchor Milk", "at most 6 Anchor Milk"):
+        capped = optimize_purchasing_plan(
+            budget_lkr=30000.0,
+            deficits=deficits,
+            supplier_quotes=quotes,
+            merchant_feedback=phrase,
+            previous_allocations=prev_alloc,
+        )
+        milk = [it for it in capped["items"] if it["sku_id"] == "SKU-001"]
+        assert len(milk) == 1
+        assert milk[0]["units_ordered"] <= 6
+
+    # Removing a SKU that also has a standing max_order_qty rule must NOT emit a spurious max_order_qty entry
+    removed_plan = optimize_purchasing_plan(
+        budget_lkr=30000.0,
+        deficits=deficits,
+        supplier_quotes=quotes,
+        merchant_feedback="remove White Sugar",
+        merchant_rules=[{"sku_id": "SKU-002", "max_order_qty": 8, "enabled": True}],
+    )
+    assert all(it["sku_id"] != "SKU-002" for it in removed_plan["items"])
+    assert not any(
+        r["sku_id"] == "SKU-002" and r["action"] == "max_order_qty"
+        for r in removed_plan["applied_rules"]
+    )
+
+    # projected_7d_range on allocated items must be a shallow copy, not aliased to deficit dict
+    milk_out = [it for it in removed_plan["items"] if it["sku_id"] == "SKU-001"][0]
+    milk_out["projected_7d_range"]["min"] = 999.0
+    assert deficits[0]["projected_7d_range"]["min"] == 10.0

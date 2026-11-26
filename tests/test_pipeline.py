@@ -421,3 +421,93 @@ def test_pipeline_attaches_audit_report_before_approval_gate():
     assert audit_report["status"] in ("CLEAN", "WARNINGS", "CRITICAL_FLAGS")
     assert "critical_count" in audit_report and "warning_count" in audit_report and "checks" in audit_report
     assert state.get("final_purchase_order", {}).get("audit_report") == audit_report
+
+
+def test_replan_no_more_than_cap_with_and_without_save_as_rule():
+    inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+    seed_suppliers_from_json(str(ROOT_DIR / "data" / "sample_suppliers.json"))
+
+    # 1. Without save_as_rule
+    tid1 = "test_no_more_than_ephemeral"
+    init1 = run_restock_pipeline(
+        budget_lkr=30000.0,
+        inventory_records=inv_df.to_dict(orient="records"),
+        sales_records=sales_df.to_dict(orient="records"),
+        thread_id=tid1,
+        strict_offline_mode=True,
+    )
+    assert any(it["sku_id"] == "SKU-002" and it["units_ordered"] > 8 for it in init1["optimized_items"])
+    res1 = resume_pipeline_with_approval(
+        approved=False,
+        rejection_reason="no more than 8 White Sugar",
+        thread_id=tid1,
+        save_as_rule=False,
+    )
+    sugar1 = [it for it in res1["optimized_items"] if it["sku_id"] == "SKU-002"]
+    assert not sugar1 or sugar1[0]["units_ordered"] <= 8
+
+    # 2. With save_as_rule=True
+    tid2 = "test_no_more_than_saved"
+    init2 = run_restock_pipeline(
+        budget_lkr=30000.0,
+        inventory_records=inv_df.to_dict(orient="records"),
+        sales_records=sales_df.to_dict(orient="records"),
+        thread_id=tid2,
+        strict_offline_mode=True,
+    )
+    assert any(it["sku_id"] == "SKU-002" and it["units_ordered"] > 8 for it in init2["optimized_items"])
+    res2 = resume_pipeline_with_approval(
+        approved=False,
+        rejection_reason="no more than 8 White Sugar",
+        thread_id=tid2,
+        save_as_rule=True,
+    )
+    sugar2 = [it for it in res2["optimized_items"] if it["sku_id"] == "SKU-002"]
+    assert not sugar2 or sugar2[0]["units_ordered"] <= 8
+    sugar_rules = [r for r in list_merchant_rules() if r["sku_id"] == "SKU-002"]
+    assert sugar_rules and sugar_rules[0]["max_order_qty"] == 8
+    assert delete_merchant_rule("SKU-002") is True
+
+
+def test_po_audit_duplicate_expiry_min_days_and_float_string_days():
+    from src.agent.po_audit import audit_purchase_order, _to_int
+
+    assert _to_int("2.0", 999) == 2
+    assert _to_int("nan", 999) == 999
+    assert _to_int(float("inf"), 999) == 999
+
+    po = {
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 2000.0,
+        "rationale": "Allocated LKR 2,000.00.",
+        "items": [
+            {"sku_id": "SKU-DUP", "product_name": "Milk", "units_ordered": 2, "total_cost_lkr": 2000.0, "confidence_level": "HIGH"},
+        ],
+    }
+    # Duplicate sku_id alerts (10 days first, 2 days second) must pick min=2 -> CRITICAL expiry_conflict
+    dup_res = audit_purchase_order(
+        po,
+        {
+            "deficits": [{"sku_id": "SKU-DUP"}],
+            "expiry_alerts": [
+                {"sku_id": "SKU-DUP", "days_to_expiry": 10},
+                {"sku_id": "SKU-DUP", "days_to_expiry": 2},
+            ],
+            "overstock_items": [],
+        },
+    )
+    assert dup_res["status"] == "CRITICAL_FLAGS"
+    assert [c["code"] for c in dup_res["checks"]] == ["expiry_conflict"]
+
+    # Float-string days_to_expiry="2.0" must parse as 2 -> CRITICAL expiry_conflict
+    float_str_res = audit_purchase_order(
+        po,
+        {
+            "deficits": [{"sku_id": "SKU-DUP"}],
+            "expiry_alerts": [{"sku_id": "SKU-DUP", "days_to_expiry": "2.0"}],
+            "overstock_items": [],
+        },
+    )
+    assert float_str_res["status"] == "CRITICAL_FLAGS"
+    assert [c["code"] for c in float_str_res["checks"]] == ["expiry_conflict"]

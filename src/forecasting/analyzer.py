@@ -4,6 +4,7 @@ Deterministic Sales Velocity, ABC Analysis, 7/30-Day Deficit Calculator, Oversto
 Demand Trend & Spike Intelligence, Expiry & Waste Management, and Profit & Pricing Intelligence.
 """
 
+import math
 from typing import List, Dict, Any, Optional
 import pandas as pd
 import numpy as np
@@ -65,6 +66,30 @@ def compute_sales_velocity(
     return grouped
 
 
+def _safe_finite_int(value: Any, default: int, minimum: int) -> int:
+    if value is None or isinstance(value, bool):
+        return max(minimum, default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return max(minimum, default)
+    if not math.isfinite(parsed):
+        return max(minimum, default)
+    return max(minimum, int(parsed))
+
+
+def _safe_finite_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(0.0, parsed)
+
+
 def score_demand_confidence(
     active_days: int,
     observed_days: int,
@@ -73,11 +98,11 @@ def score_demand_confidence(
     horizon_days: int = 7,
 ) -> Dict[str, Any]:
     """Computes deterministic demand confidence score (0-100), level, and horizon min/max band."""
-    act = max(0, int(active_days or 0))
-    obs = max(1, int(observed_days or 1))
-    vel = max(0.0, float(daily_velocity or 0.0))
-    std = max(0.0, float(daily_std or 0.0))
-    hz = max(1, int(horizon_days or 7))
+    act = _safe_finite_int(active_days, 0, 0)
+    obs = _safe_finite_int(observed_days, 1, 1)
+    vel = _safe_finite_float(daily_velocity, 0.0)
+    std = _safe_finite_float(daily_std, 0.0)
+    hz = _safe_finite_int(horizon_days, 7, 1)
 
     if act <= 0 or vel <= 0.0:
         return {

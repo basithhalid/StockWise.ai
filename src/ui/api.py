@@ -80,6 +80,13 @@ class MerchantRuleRequest(BaseModel):
     notes: Optional[str] = None
     enabled: bool = True
 
+    @field_validator("max_order_qty", mode="before")
+    @classmethod
+    def reject_bool_max_order_qty(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_order_qty must be an integer, not a boolean.")
+        return value
+
     @field_validator("sku_id")
     @classmethod
     def validate_sku_id(cls, value: str) -> str:

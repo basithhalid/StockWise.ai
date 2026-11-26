@@ -184,3 +184,23 @@ def test_optimizer_carries_confidence_fields_onto_allocated_items():
     )
     assert len(synthetic_plan["items"]) == 1
     assert synthetic_plan["items"][0]["units_ordered"] == 5
+
+
+def test_score_demand_confidence_handles_nan_and_inf():
+    import math
+    from src.forecasting.analyzer import score_demand_confidence
+
+    cases = [
+        score_demand_confidence(active_days=5, observed_days=14, daily_velocity=float("nan"), daily_std=0.5),
+        score_demand_confidence(active_days=10, observed_days=14, daily_velocity=4.0, daily_std=float("nan")),
+        score_demand_confidence(active_days=10, observed_days=14, daily_velocity=float("inf"), daily_std=float("inf")),
+        score_demand_confidence(active_days=float("nan"), observed_days=float("nan"), daily_velocity=2.0, daily_std=1.0, horizon_days=float("nan")),
+    ]
+    for res in cases:
+        assert isinstance(res["confidence_score"], int)
+        assert 0 <= res["confidence_score"] <= 100
+        assert res["confidence_level"] in ("HIGH", "MEDIUM", "LOW")
+        assert math.isfinite(res["projected_7d_range"]["min"])
+        assert math.isfinite(res["projected_7d_range"]["max"])
+        assert res["projected_7d_range"]["min"] >= 0.0
+        assert res["projected_7d_range"]["max"] >= res["projected_7d_range"]["min"]
