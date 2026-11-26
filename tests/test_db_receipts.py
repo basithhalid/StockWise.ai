@@ -231,3 +231,163 @@ def test_receive_purchase_order_rejects_invalid_adjustments(tmp_path, bad_adjust
     assert get_purchase_order("PO-20261127-003", db_path=db_file)["status"] == "APPROVED"
     by_sku = {it["sku_id"]: it["current_stock"] for it in list_inventory_items(db_path=db_file)}
     assert by_sku["SKU-001"] == 2
+
+
+def test_legacy_purchase_orders_migration_and_save_preserves_received_at(tmp_path):
+    import json
+    import sqlite3
+
+    db_file = str(tmp_path / "legacy_migration.db")
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            """
+            CREATE TABLE purchase_orders (
+                po_id TEXT PRIMARY KEY,
+                created_at TEXT,
+                budget_lkr REAL,
+                total_spent_lkr REAL,
+                status TEXT,
+                rationale TEXT,
+                items_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO purchase_orders (po_id, created_at, budget_lkr, total_spent_lkr, status, rationale, items_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "PO-LEGACY-001",
+                "2026-11-26 08:00:00",
+                5000.0,
+                2000.0,
+                "APPROVED",
+                "Legacy PO",
+                json.dumps([{"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 5}]),
+            ),
+        )
+        conn.commit()
+
+    ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"), db_path=db_file)
+    legacy = get_purchase_order("PO-LEGACY-001", db_path=db_file)
+    assert legacy is not None
+    assert legacy["received_at"] is None
+
+    res = receive_purchase_order("PO-LEGACY-001", db_path=db_file)
+    saved_received_at = res["received_at"]
+    assert saved_received_at
+
+    # Re-saving without received_at must preserve the existing received_at
+    save_purchase_order(
+        {
+            "po_id": "PO-LEGACY-001",
+            "created_at": "2026-11-26 08:00:00",
+            "budget_limit_lkr": 5000.0,
+            "total_spent_lkr": 2000.0,
+            "status": "RECEIVED",
+            "rationale": "Updated rationale",
+            "items": [{"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 5}],
+        },
+        db_path=db_file,
+    )
+    reloaded = get_purchase_order("PO-LEGACY-001", db_path=db_file)
+    assert reloaded["received_at"] == saved_received_at
+    assert reloaded["rationale"] == "Updated rationale"
+
+
+def test_receive_purchase_order_aggregates_duplicate_po_items_and_partial_adjustments(tmp_path):
+    db_file = str(tmp_path / "dup_po_items.db")
+    ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"), db_path=db_file)
+
+    po = {
+        "po_id": "PO-DUP-ITEMS-001",
+        "created_at": "2026-11-27 12:00:00",
+        "budget_limit_lkr": 20000.0,
+        "total_spent_lkr": 12000.0,
+        "status": "APPROVED",
+        "rationale": "Split supplier order",
+        "items": [
+            {"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 4},
+            {"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 6},
+            {"sku_id": "SKU-002", "product_name": "White Sugar", "units_ordered": 5},
+            {"sku_id": "SKU-002", "product_name": "White Sugar", "units_ordered": 5},
+            {"sku_id": "SKU-GHOST", "product_name": "Missing", "units_ordered": 2},
+            {"sku_id": "SKU-GHOST", "product_name": "Missing", "units_ordered": 3},
+        ],
+    }
+    save_purchase_order(po, db_path=db_file)
+
+    # Partial adjustments:
+    # SKU-001 omits received_qty -> defaults to aggregated units_ordered (4 + 6 = 10); before=2, sold=1 -> 11
+    # SKU-002 omits sold_since_order -> defaults to 0; before=5, received=7 -> 12
+    res = receive_purchase_order(
+        "PO-DUP-ITEMS-001",
+        adjustments=[
+            {"sku_id": "SKU-001", "sold_since_order": 1},
+            {"sku_id": "SKU-002", "received_qty": 7},
+        ],
+        db_path=db_file,
+    )
+    assert len(res["updated_items"]) == 2
+    assert res["skipped_skus"] == ["SKU-GHOST"]
+
+    updated_map = {it["sku_id"]: it for it in res["updated_items"]}
+    assert updated_map["SKU-001"]["received_qty"] == 10
+    assert updated_map["SKU-001"]["after_stock"] == 11
+    assert updated_map["SKU-002"]["sold_since_order"] == 0
+    assert updated_map["SKU-002"]["after_stock"] == 12
+
+
+def test_receive_purchase_order_rejects_duplicate_adjustment_and_string_qty(tmp_path):
+    db_file = str(tmp_path / "edge_validation.db")
+    ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"), db_path=db_file)
+
+    po = {
+        "po_id": "PO-EDGE-001",
+        "created_at": "2026-11-27 12:30:00",
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 4000.0,
+        "status": "APPROVED",
+        "rationale": "Edge validation",
+        "items": [{"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 5}],
+    }
+    save_purchase_order(po, db_path=db_file)
+
+    with pytest.raises(ValueError):
+        receive_purchase_order(
+            "PO-EDGE-001",
+            adjustments=[
+                {"sku_id": "SKU-001", "sold_since_order": 0, "received_qty": 5},
+                {"sku_id": "SKU-001", "sold_since_order": 1, "received_qty": 4},
+            ],
+            db_path=db_file,
+        )
+
+    with pytest.raises(ValueError):
+        receive_purchase_order(
+            "PO-EDGE-001",
+            adjustments=[{"sku_id": "SKU-001", "sold_since_order": "5", "received_qty": 5}],
+            db_path=db_file,
+        )
+
+    assert get_purchase_order("PO-EDGE-001", db_path=db_file)["status"] == "APPROVED"
+
+
+def test_sync_inventory_from_records_invalid_and_empty_inputs(tmp_path):
+    db_file = str(tmp_path / "sync_edge.db")
+    ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"), db_path=db_file)
+
+    bad_records = [
+        {"sku_id": "", "product_name": "X", "current_stock": 1, "min_safety_stock": 1, "unit_cost_lkr": 10, "selling_price_lkr": 12},
+        {"sku_id": "SKU-X", "product_name": "X", "current_stock": True, "min_safety_stock": 1, "unit_cost_lkr": 10, "selling_price_lkr": 12},
+        {"sku_id": "SKU-X", "product_name": "X", "current_stock": -1, "min_safety_stock": 1, "unit_cost_lkr": 10, "selling_price_lkr": 12},
+        {"sku_id": "SKU-X", "product_name": "X", "current_stock": 1, "min_safety_stock": 1, "unit_cost_lkr": float("nan"), "selling_price_lkr": 12},
+    ]
+    for bad in bad_records:
+        with pytest.raises(ValueError):
+            sync_inventory_from_records([bad], db_path=db_file)
+        assert len(list_inventory_items(db_path=db_file)) == 12
+
+    assert sync_inventory_from_records([], db_path=db_file) == 0
+    assert list_inventory_items(db_path=db_file) == []

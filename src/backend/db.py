@@ -410,9 +410,17 @@ def save_purchase_order(po_doc: Dict[str, Any], db_path: Optional[str] = None) -
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT OR REPLACE INTO purchase_orders
+            INSERT INTO purchase_orders
                 (po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(po_id) DO UPDATE SET
+                created_at = excluded.created_at,
+                budget_lkr = excluded.budget_lkr,
+                total_spent_lkr = excluded.total_spent_lkr,
+                status = excluded.status,
+                rationale = excluded.rationale,
+                items_json = excluded.items_json,
+                received_at = COALESCE(excluded.received_at, purchase_orders.received_at)
             """,
             (
                 str(po_doc.get("po_id", "")),
@@ -481,10 +489,11 @@ def receive_purchase_order(
 
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
-    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+    with contextlib.closing(sqlite3.connect(resolved_path, timeout=10.0, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
-        with conn:
-            cursor = conn.cursor()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
             cursor.execute(
                 """
                 SELECT po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json
@@ -524,6 +533,14 @@ def receive_purchase_order(
                 )
                 adj_map[adj_sku] = (sold_val, recv_val)
 
+            aggregated_qty_by_sku = _aggregate_item_quantities(
+                [
+                    dict(item, units_ordered=0 if item.get("units_ordered") is None else item.get("units_ordered"))
+                    for item in po.get("items", [])
+                    if isinstance(item, dict)
+                ]
+            )
+
             received_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute(
                 """
@@ -540,13 +557,7 @@ def receive_purchase_order(
 
             updated_items: List[Dict[str, Any]] = []
             skipped_skus: List[str] = []
-            for item in po.get("items", []):
-                if not isinstance(item, dict):
-                    continue
-                sku_id = str(item.get("sku_id") or "").strip()
-                if not sku_id:
-                    continue
-                units_ordered = _parse_non_negative_qty(item.get("units_ordered", 0), sku_id)
+            for sku_id, units_ordered in aggregated_qty_by_sku.items():
                 sold_opt, recv_opt = adj_map.get(sku_id, (None, None))
                 sold_since_order = 0 if sold_opt is None else sold_opt
                 received_qty = units_ordered if recv_opt is None else recv_opt
@@ -576,6 +587,11 @@ def receive_purchase_order(
                         "after_stock": after_stock,
                     }
                 )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     return {
         "po_id": cleaned_po_id,
