@@ -401,3 +401,40 @@ def test_cap_phrasing_no_more_than_and_removed_sku_applied_rules_and_range_copy(
     milk_out = [it for it in removed_plan["items"] if it["sku_id"] == "SKU-001"][0]
     milk_out["projected_7d_range"]["min"] = 999.0
     assert deficits[0]["projected_7d_range"]["min"] == 10.0
+
+
+def test_critical_high_price_sku_not_starved_by_cheap_sku(tmp_path):
+    """Critical high-ticket SKUs (e.g. Milk Powder) must not be starved at LKR 30k by cheap staples, and multi-supplier POs must mix SUP-01 and SUP-02."""
+    import json
+    import pandas as pd
+    from pathlib import Path
+    from src.forecasting.analyzer import calculate_inventory_deficits, analyze_expiry_and_waste_risk
+
+    root = Path(__file__).resolve().parent.parent
+    inv_df = pd.read_csv(root / "data" / "sample_inventory.csv")
+    sales_df = pd.read_csv(root / "data" / "sample_sales.csv")
+    deficits = calculate_inventory_deficits(inv_df, sales_df, horizon_days=7)
+    expiry = analyze_expiry_and_waste_risk(inv_df, sales_df)
+
+    with open(root / "data" / "sample_suppliers.json", "r", encoding="utf-8") as f:
+        sup_data = json.load(f)
+    quotes = []
+    for s in sup_data["suppliers"]:
+        for sku_id, q in s["items"].items():
+            quotes.append({
+                "supplier_id": s["supplier_id"],
+                "supplier_name": s["supplier_name"],
+                "lead_time_days": s["lead_time_days"],
+                "sku_id": sku_id,
+                "unit_price_lkr": q["unit_price_lkr"],
+                "moq": q["moq"],
+                "in_stock": q["in_stock"],
+            })
+
+    plan = optimize_purchasing_plan(30000.0, deficits, quotes, expiry_alerts=expiry)
+    assert plan["total_spent_lkr"] <= 30000.0
+    by_sku = {it["sku_id"]: it for it in plan["items"]}
+    assert "SKU-001" in by_sku, f"Expected urgent SKU-001 Anchor Milk in PO, got {list(by_sku)}"
+    assert "SKU-002" in by_sku, f"Expected urgent SKU-002 White Sugar in PO, got {list(by_sku)}"
+    assert by_sku["SKU-001"]["supplier_id"] == "SUP-02"
+    assert len({it["supplier_id"] for it in plan["items"]}) >= 2

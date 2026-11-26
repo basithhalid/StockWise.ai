@@ -241,10 +241,90 @@ class PrivacyShield:
             for o in (state.get("overstock_items") or [])
         ]
 
+        # Build masked per-item supplier availability (zero rupee prices exposed)
+        target_skus = {
+            str(entry.get("sku_id"))
+            for entry in ((state.get("deficits") or [])[:8] + (state.get("optimized_items") or []))
+            if entry.get("sku_id")
+        }
+        supplier_options_by_item: Dict[str, List[Dict[str, Any]]] = {}
+        quotes_by_sku: Dict[str, List[Dict[str, Any]]] = {}
+        for q in (state.get("supplier_quotes") or []):
+            sku_str = str(q.get("sku_id") or "")
+            if not sku_str:
+                continue
+            quotes_by_sku.setdefault(sku_str, []).append(q)
+            if target_skus and sku_str not in target_skus:
+                continue
+            item_tok = _item_token({"sku_id": sku_str})
+            sup_tok = (
+                fwd.get(str(q.get("supplier_name", "")))
+                or fwd.get(str(q.get("supplier_id", "")))
+                or "SUPPLIER_X"
+            )
+            supplier_options_by_item.setdefault(item_tok, []).append({
+                "supplier": sup_tok,
+                "in_stock": bool(q.get("in_stock", True)),
+                "moq": int(q.get("moq", 1)),
+                "lead_time_days": int(q.get("lead_time_days", 2)),
+            })
+        supplier_options = [
+            {"item": item_tok, "suppliers": opts}
+            for item_tok, opts in supplier_options_by_item.items()
+        ]
+
+        # Build masked deterministic reasons for deficit items excluded from optimized_items
+        allocated_skus = {str(i.get("sku_id")) for i in (state.get("optimized_items") or [])}
+        rules_by_sku: Dict[str, List[Dict[str, Any]]] = {}
+        for r in (state.get("applied_rules") or []):
+            r_sku = str(r.get("sku_id") or "")
+            if r_sku:
+                rules_by_sku.setdefault(r_sku, []).append(r)
+        expiry_skus_3d = {
+            str(e.get("sku_id"))
+            for e in (state.get("expiry_alerts") or [])
+            if e.get("days_to_expiry") is not None and int(e.get("days_to_expiry")) <= 3
+        }
+
+        unallocated_deficits = []
+        for d in (state.get("deficits") or [])[:8]:
+            d_sku = str(d.get("sku_id") or "")
+            if not d_sku or d_sku in allocated_skus:
+                continue
+            sku_rules = rules_by_sku.get(d_sku, [])
+            rule_actions = {str(r.get("action") or "") for r in sku_rules}
+            cur_stk = int(d.get("current_stock") or 0)
+            min_safe = int(d.get("min_safety_stock") or 0)
+            sku_quotes = quotes_by_sku.get(d_sku, [])
+            in_stock_quotes = [q for q in sku_quotes if q.get("in_stock", True)]
+
+            if "blocked_sku" in rule_actions:
+                reason = "blocked_by_merchant_rule"
+            elif "blocked_supplier_no_alternative" in rule_actions:
+                reason = "blocked_supplier_rule_no_alternative"
+            elif d_sku in expiry_skus_3d and cur_stk >= min_safe and min_safe > 0:
+                reason = "perishability_cap_3d"
+            elif sku_quotes and not in_stock_quotes:
+                reason = "out_of_stock_all_suppliers"
+            elif in_stock_quotes and min(max(1, int(q.get("moq", 1))) for q in in_stock_quotes) > int(d.get("units_needed") or 0):
+                reason = "moq_exceeds_units_needed"
+            else:
+                reason = "budget_priority_tradeoff"
+
+            unallocated_deficits.append({
+                "item": _item_token(d),
+                "days_left": d.get("days_left"),
+                "urgency": d.get("urgency"),
+                "units_needed": d.get("units_needed"),
+                "reason": reason,
+            })
+
         masked_summary = {
             "budget_utilization_pct": f"{util_pct}% (0% overrun)",
             "allocated_items": masked_items,
             "deficits": masked_deficits,
+            "unallocated_deficits": unallocated_deficits,
+            "supplier_options": supplier_options,
             "overstock": masked_overstock,
             "expiry_alerts": masked_expiry,
             "demand_trends": masked_trends,

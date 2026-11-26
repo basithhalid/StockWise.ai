@@ -189,8 +189,57 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
             return "\n".join(lines)
         return "All products currently meet the >=10% profit margin threshold."
 
-    if any(k in q for k in ["supplier", "vendor", "switch", "milk", "anchor", "kumara", "pettah", "sku-001"]):
+    if any(k in q for k in ["supplier", "vendor", "switch", "milk", "anchor", "kumara", "pettah", "sku-001", "not in", "missing", "skipped", "why wasn"]):
+        quotes = state.get("supplier_quotes") or []
+        rules = state.get("applied_rules") or []
         sku1 = next((i for i in items if i.get("sku_id") == "SKU-001"), None)
+
+        # Check if merchant asked about a specific deficit product missing from the draft PO
+        allocated_skus = {str(i.get("sku_id")) for i in items}
+        missing_match = None
+        for d in deficits:
+            d_sku = str(d.get("sku_id") or "")
+            if d_sku in allocated_skus:
+                continue
+            pname_tokens = [tok for tok in str(d.get("product_name", "")).lower().split() if len(tok) >= 4]
+            if d_sku.lower() in q or any(tok in q for tok in pname_tokens):
+                missing_match = d
+                break
+
+        if missing_match is not None:
+            m_sku = str(missing_match["sku_id"])
+            m_name = str(missing_match["product_name"])
+            m_quotes = [sup_q for sup_q in quotes if str(sup_q.get("sku_id")) == m_sku]
+            in_stk = [sup_q for sup_q in m_quotes if sup_q.get("in_stock", True)]
+            out_stk = [sup_q for sup_q in m_quotes if not sup_q.get("in_stock", True)]
+            m_rule = [r for r in rules if str(r.get("sku_id")) == m_sku]
+            sup_note = ""
+            if in_stk:
+                s0 = sorted(in_stk, key=lambda x: x.get("unit_price_lkr", 0))[0]
+                sup_note = (
+                    f" Supplier **{s0.get('supplier_name')} ({s0.get('supplier_id')})** is **in stock** "
+                    f"at LKR {float(s0.get('unit_price_lkr', 0)):,.2f}/unit (MOQ {int(s0.get('moq', 1))})"
+                )
+                if out_stk:
+                    sup_note += f", while {out_stk[0].get('supplier_name')} ({out_stk[0].get('supplier_id')}) is out of stock."
+                else:
+                    sup_note += "."
+            elif out_stk:
+                sup_note = " All mapped suppliers for this SKU are currently out of stock."
+
+            if any(r.get("action") in ("blocked_sku", "blocked_supplier_no_alternative") for r in m_rule):
+                reason_txt = f"it was excluded by your standing rule ({m_rule[0].get('detail')})."
+            elif any(str(e.get("sku_id")) == m_sku and e.get("days_to_expiry") is not None and int(e.get("days_to_expiry")) <= 3 for e in expiry):
+                reason_txt = "it was held back by the 3-day perishability guard so fresh stock won't spoil."
+            elif m_quotes and not in_stk:
+                reason_txt = "no mapped supplier currently has stock."
+            else:
+                reason_txt = (
+                    f"it was skipped under budget priority trade-offs within your LKR {budget:,.2f} limit "
+                    f"(the draft PO freely mixes multiple suppliers rather than locking to one)."
+                )
+            return f"**{m_name} ({m_sku})** was not included in this draft PO because {reason_txt}{sup_note}"
+
         if sku1:
             if sku1.get("supplier_id") == "SUP-02":
                 return (
@@ -203,7 +252,7 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
                 f"For **SKU-001 ({sku1['product_name']})**, the plan allocates **{sku1['units_ordered']} units** "
                 f"from **{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit."
             )
-        return "We source across Kumara Wholesale Distributors (SUP-01, 2-day lead time) and Pettah Central Commercial Traders (SUP-02, 1-day express lead time), automatically failing over when a primary vendor is out of stock."
+        return "We source across Kumara Wholesale Distributors (SUP-01, 2-day lead time) and Pettah Central Commercial Traders (SUP-02, 1-day express lead time), automatically failing over per SKU when a primary vendor is out of stock."
 
     if any(k in q for k in ["overstock", "slow", "excess", "tied"]):
         if not overstock:
@@ -299,12 +348,18 @@ def chat_with_stockwise_agent(
 
     context_prompt = f"""You are StockWise AI, a friendly, natural conversational retail business advisor and procurement copilot for a Sri Lankan grocery shop owner.
 Have a natural, helpful conversation with the shop owner about their demands, sales trends, stockouts, expiry discounts, pricing suggestions, supplier choices, or general business ideas.
-Use the verified masked shop metrics below whenever relevant, and never invent fake numbers. Keep item tokens (e.g. ITEM_01) and supplier tokens (e.g. SUPPLIER_A) verbatim in your reply so the local proxy can restore real names.
+Use the verified masked shop metrics below whenever relevant, and never invent fake numbers or supplier restrictions.
+IMPORTANT PROCUREMENT RULES:
+- A single PO can mix multiple suppliers simultaneously: each SKU picks its own preferred or cheapest feasible in-stock supplier from Supplier Options. NEVER claim a draft PO is restricted or mapped exclusively to one supplier.
+- Only explain missing deficit items using the exact reason in Unallocated Deficits (e.g. budget_priority_tradeoff, blocked_by_merchant_rule, perishability_cap_3d, out_of_stock_all_suppliers, moq_exceeds_units_needed) and Supplier Options below.
+- Keep item tokens (e.g. ITEM_01) and supplier tokens (e.g. SUPPLIER_A) verbatim in your reply so the local proxy can restore real names.
 
 MASKED SHOP DATA:
 - Budget Utilization: {masked_summary['budget_utilization_pct']}
 - Allocated PO Items: {masked_summary['allocated_items']}
 - Critical & Low-Stock Deficits: {masked_summary['deficits']}
+- Unallocated Deficits (why omitted from draft PO): {masked_summary.get('unallocated_deficits', [])}
+- Supplier Options (per-item stock/MOQ/lead-time): {masked_summary.get('supplier_options', [])}
 - Overstocked Items: {masked_summary['overstock']}
 - Expiry & Waste Alerts: {masked_summary['expiry_alerts']}
 - Demand Trends (7d/30d & WoW %): {masked_summary['demand_trends']}

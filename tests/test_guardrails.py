@@ -395,3 +395,95 @@ def test_chat_local_fallback_vs_strict_offline(monkeypatch):
     # 3. strict_offline_mode=True -> STRICT_OFFLINE
     res_strict = orchestrator.chat_with_stockwise_agent("Summary?", state=state, strict_offline_mode=True)
     assert res_strict["privacy_mode"] == "STRICT_OFFLINE"
+
+
+def test_privacy_shield_includes_supplier_options_and_unallocated_reasons(monkeypatch):
+    import sys
+    import types
+    from src.agent import orchestrator
+    from src.agent.privacy import PrivacyShield
+
+    state = {
+        "budget_lkr": 30000.0,
+        "total_allocated_cost": 29930.0,
+        "optimized_items": [
+            {
+                "sku_id": "SKU-002",
+                "product_name": "White Sugar 1kg",
+                "supplier_id": "SUP-01",
+                "supplier_name": "Kumara Wholesale Distributors (Colombo)",
+                "units_ordered": 82,
+                "unit_price_lkr": 255.0,
+            }
+        ],
+        "deficits": [
+            {"sku_id": "SKU-001", "product_name": "Anchor Full Cream Milk Powder 400g", "days_left": 0.4, "abc_tier": "A", "urgency": "CRITICAL", "units_needed": 43, "current_stock": 2, "min_safety_stock": 12},
+            {"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "days_left": 0.6, "abc_tier": "A", "urgency": "HIGH", "units_needed": 83, "current_stock": 5, "min_safety_stock": 25},
+        ],
+        "supplier_quotes": [
+            {"sku_id": "SKU-001", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors (Colombo)", "unit_price_lkr": 1040.0, "moq": 6, "lead_time_days": 2, "in_stock": 0},
+            {"sku_id": "SKU-001", "supplier_id": "SUP-02", "supplier_name": "Pettah Central Commercial Traders", "unit_price_lkr": 1060.0, "moq": 4, "lead_time_days": 1, "in_stock": 1},
+            {"sku_id": "SKU-002", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors (Colombo)", "unit_price_lkr": 255.0, "moq": 10, "lead_time_days": 2, "in_stock": 1},
+        ],
+        "applied_rules": [],
+        "expiry_alerts": [],
+        "overstock_items": [],
+        "demand_trends": [],
+        "profitability_report": [],
+    }
+
+    masked_summary, fwd_map, _rev_map = PrivacyShield.mask_state_for_llm(state)
+    assert "supplier_options" in masked_summary
+    assert "unallocated_deficits" in masked_summary
+    serialized = str(masked_summary)
+    assert "Anchor Full Cream Milk Powder 400g" not in serialized
+    assert "Pettah Central" not in serialized
+    assert "Kumara Wholesale" not in serialized
+    assert "SKU-001" not in serialized and "SUP-02" not in serialized
+    assert "1060" not in serialized and "1040" not in serialized and "255" not in serialized
+
+    milk_token = fwd_map["Anchor Full Cream Milk Powder 400g"]
+    unalloc = {u["item"]: u for u in masked_summary["unallocated_deficits"]}
+    assert milk_token in unalloc
+    assert unalloc[milk_token]["reason"] == "budget_priority_tradeoff"
+
+    # Offline copilot must NOT falsely say "mapped exclusively to one supplier" or hide unallocated SKU-001
+    offline_reply = orchestrator.chat_with_stockwise_agent(
+        "Why is Anchor Full Cream Milk Powder 400g not in the shopping list?",
+        state=state,
+        strict_offline_mode=True,
+    )["reply"]
+    assert "not included" in offline_reply.lower() or "skipped" in offline_reply.lower() or "budget" in offline_reply.lower()
+    assert "Pettah Central" in offline_reply
+
+    # Online prompt sent to Gemini must state PO is multi-supplier and include unallocated_deficits + supplier_options
+    captured_prompts = []
+
+    class _MockModels:
+        def generate_content(self, model, contents):
+            captured_prompts.append(contents)
+            return types.SimpleNamespace(text=f"{milk_token} was omitted due to budget trade-offs.")
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            self.models = _MockModels()
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _MockClient
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai
+    monkeypatch.setattr(orchestrator, "_get_api_key_and_model", lambda: ("fake-key", "gemini-2.5-flash"))
+    monkeypatch.setattr(orchestrator, "_GEMINI_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    res = orchestrator.chat_with_stockwise_agent(
+        "Why is Anchor Milk missing?",
+        state=state,
+        strict_offline_mode=False,
+    )
+    assert "Anchor Full Cream Milk Powder 400g" in res["reply"]
+    assert len(captured_prompts) == 1
+    assert "Unallocated Deficits" in captured_prompts[0]
+    assert "Supplier Options" in captured_prompts[0]
+    assert "multiple suppliers" in captured_prompts[0].lower()

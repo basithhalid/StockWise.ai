@@ -5,6 +5,7 @@ Guarantees 0% budget overruns and supports exact unit adjustments (e.g., 'reduce
 'add 5 units of dhal', 'set milk to 4') during Human-in-the-Loop replanning.
 """
 
+import math
 import re
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Optional, Tuple
@@ -436,6 +437,9 @@ def optimize_purchasing_plan(
         weight = 100.0 if item.get("abc_tier") == "A" else 50.0 if item.get("abc_tier") == "B" else 20.0
         if item.get("urgency") == "CRITICAL":
             weight *= 2.0
+        raw_days = item.get("days_left")
+        if isinstance(raw_days, (int, float)) and not isinstance(raw_days, bool) and math.isfinite(float(raw_days)) and float(raw_days) >= 0.0:
+            weight *= 1.0 + max(0.0, (7.0 - min(7.0, float(raw_days))) / 5.0)
 
         max_u = int(item["units_needed"])
         cur_ordered = prev_qty_map.get(sku, 0)
@@ -548,51 +552,69 @@ def optimize_purchasing_plan(
         }
 
     n = len(candidates)
-    # Decision vector: [x_0..x_{n-1}, y_0..y_{n-1}] where y_i in {0, 1}
-    c_x = -np.array([cand["priority_weight"] for cand in candidates], dtype=float)
+    # Piecewise diminishing-returns MILP so cheap staples do not starve urgent high-cost SKUs.
+    # Decision vector: [u_0..u_{n-1} (survival), v_0..v_{n-1} (top-up), y_0..y_{n-1} (binary indicator)]
+    core_caps = [
+        min(cand["max_units"], max(cand["eff_moq"], int(math.ceil(cand["max_units"] * 0.25))))
+        for cand in candidates
+    ]
+    fill_caps = [
+        max(0, cand["max_units"] - core_cap)
+        for cand, core_cap in zip(candidates, core_caps)
+    ]
+    price_scales = [max(1.0, float(cand["unit_price"])) for cand in candidates]
+
+    c_u = -np.array([cand["priority_weight"] * 10.0 * ps for cand, ps in zip(candidates, price_scales)], dtype=float)
+    c_v = -np.array([cand["priority_weight"] * 1.0 * ps for cand, ps in zip(candidates, price_scales)], dtype=float)
     c_y = np.full(n, 0.01, dtype=float)
-    c = np.concatenate([c_x, c_y])
+    c = np.concatenate([c_u, c_v, c_y])
 
     # Constraint rows:
-    # Row 0: Sum(price_i * x_i) <= budget_lkr
-    # Rows 1..n: x_i - eff_moq_i * y_i >= 0
-    # Rows n+1..2n: x_i - max_units_i * y_i <= 0
+    # Row 0: Sum(price_i * (u_i + v_i)) <= budget_lkr
+    # Rows 1..n: u_i + v_i - eff_moq_i * y_i >= 0
+    # Rows n+1..2n: u_i + v_i - max_units_i * y_i <= 0
     A_rows = []
     lb_rows = []
     ub_rows = []
 
-    budget_row = np.zeros(2 * n, dtype=float)
-    budget_row[:n] = [cand["unit_price"] for cand in candidates]
+    budget_row = np.zeros(3 * n, dtype=float)
+    prices_arr = np.array([cand["unit_price"] for cand in candidates], dtype=float)
+    budget_row[:n] = prices_arr
+    budget_row[n:2 * n] = prices_arr
     A_rows.append(budget_row)
     lb_rows.append(0.0)
     ub_rows.append(float(budget_lkr))
 
     for i, cand in enumerate(candidates):
-        moq_row = np.zeros(2 * n, dtype=float)
+        moq_row = np.zeros(3 * n, dtype=float)
         moq_row[i] = 1.0
-        moq_row[n + i] = -float(cand["eff_moq"])
+        moq_row[n + i] = 1.0
+        moq_row[2 * n + i] = -float(cand["eff_moq"])
         A_rows.append(moq_row)
         lb_rows.append(0.0)
         ub_rows.append(np.inf)
 
-        ub_link_row = np.zeros(2 * n, dtype=float)
+        ub_link_row = np.zeros(3 * n, dtype=float)
         ub_link_row[i] = 1.0
-        ub_link_row[n + i] = -float(cand["max_units"])
+        ub_link_row[n + i] = 1.0
+        ub_link_row[2 * n + i] = -float(cand["max_units"])
         A_rows.append(ub_link_row)
         lb_rows.append(-np.inf)
         ub_rows.append(0.0)
 
     constraints = LinearConstraint(np.vstack(A_rows), lb_rows, ub_rows)
     lb = np.concatenate([
-        np.array([cand["min_units"] for cand in candidates], dtype=float),
+        np.array([min(cand["min_units"], core_cap) for cand, core_cap in zip(candidates, core_caps)], dtype=float),
+        np.zeros(n, dtype=float),
         np.zeros(n, dtype=float),
     ])
     ub = np.concatenate([
-        np.array([cand["max_units"] for cand in candidates], dtype=float),
+        np.array(core_caps, dtype=float),
+        np.array(fill_caps, dtype=float),
         np.ones(n, dtype=float),
     ])
     bounds = Bounds(lb=lb, ub=ub)
-    integrality = np.ones(2 * n)
+    integrality = np.ones(3 * n)
 
     res = milp(c=c, constraints=constraints, bounds=bounds, integrality=integrality)
 
@@ -600,7 +622,7 @@ def optimize_purchasing_plan(
     total_spent = 0.0
 
     if res.success:
-        allocations = np.round(res.x[:n]).astype(int)
+        allocations = np.round(res.x[:n] + res.x[n:2 * n]).astype(int)
         for cand, qty in zip(candidates, allocations):
             qty_int = int(qty)
             if qty_int > 0:
