@@ -117,6 +117,23 @@ def init_db(db_path: Optional[str] = None):
                        );
                        """)
 
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS order_feedback_outcomes
+                       (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           po_id TEXT NOT NULL,
+                           sku_id TEXT NOT NULL,
+                           suggested_qty INTEGER NOT NULL,
+                           approved_qty INTEGER NOT NULL,
+                           created_at TEXT NOT NULL
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE INDEX IF NOT EXISTS idx_feedback_outcomes_sku_created
+                       ON order_feedback_outcomes(sku_id, created_at DESC, id DESC);
+                       """)
+
         conn.commit()
 
 
@@ -387,3 +404,110 @@ def delete_merchant_rule(sku_id: str, db_path: Optional[str] = None) -> bool:
         deleted = cursor.rowcount > 0
         conn.commit()
         return deleted
+
+
+def _aggregate_item_quantities(items: Optional[List[Dict[str, Any]]]) -> Dict[str, int]:
+    """Sums non-negative item quantities per non-empty sku_id."""
+    totals: Dict[str, int] = {}
+    for item in items or []:
+        sku_id = str(item.get("sku_id") or "").strip()
+        if not sku_id:
+            continue
+        qty = max(0, int(item.get("units_ordered") or 0))
+        totals[sku_id] = totals.get(sku_id, 0) + qty
+    return totals
+
+
+def record_feedback_outcomes(
+    po_id: str,
+    initial_items: List[Dict[str, Any]],
+    approved_items: List[Dict[str, Any]],
+    created_at: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> int:
+    """Idempotently records suggested vs. approved quantities per SKU for a PO."""
+    cleaned_po_id = str(po_id or "").strip()
+    if not cleaned_po_id:
+        return 0
+
+    resolved_created_at = created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    initial_map = _aggregate_item_quantities(initial_items)
+    approved_map = _aggregate_item_quantities(approved_items)
+    all_skus = sorted(set(initial_map.keys()) | set(approved_map.keys()))
+
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM order_feedback_outcomes WHERE po_id = ?", (cleaned_po_id,))
+        if all_skus:
+            rows = [
+                (
+                    cleaned_po_id,
+                    sku_id,
+                    initial_map.get(sku_id, 0),
+                    approved_map.get(sku_id, 0),
+                    resolved_created_at,
+                )
+                for sku_id in all_skus
+            ]
+            cursor.executemany(
+                """
+                INSERT INTO order_feedback_outcomes
+                    (po_id, sku_id, suggested_qty, approved_qty, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        conn.commit()
+    return len(all_skus)
+
+
+def list_feedback_outcomes(
+    sku_ids: Optional[List[str]] = None,
+    limit_per_sku: int = 10,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Returns newest-first feedback outcome rows sliced up to limit_per_sku per SKU."""
+    cleaned_skus: Optional[List[str]] = None
+    if sku_ids is not None:
+        cleaned_skus = [str(s).strip() for s in sku_ids if str(s or "").strip()]
+        if not cleaned_skus:
+            return []
+
+    per_sku_limit = max(1, int(limit_per_sku))
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        if cleaned_skus is not None:
+            placeholders = ",".join(["?"] * len(cleaned_skus))
+            cursor.execute(
+                f"""
+                SELECT id, po_id, sku_id, suggested_qty, approved_qty, created_at
+                FROM order_feedback_outcomes
+                WHERE sku_id IN ({placeholders})
+                ORDER BY created_at DESC, id DESC
+                """,
+                cleaned_skus,
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT id, po_id, sku_id, suggested_qty, approved_qty, created_at
+                FROM order_feedback_outcomes
+                ORDER BY created_at DESC, id DESC
+                """
+            )
+
+        counts: Dict[str, int] = {}
+        results: List[Dict[str, Any]] = []
+        for row in cursor.fetchall():
+            item = dict(row)
+            sku = item["sku_id"]
+            seen = counts.get(sku, 0)
+            if seen < per_sku_limit:
+                counts[sku] = seen + 1
+                results.append(item)
+        return results
