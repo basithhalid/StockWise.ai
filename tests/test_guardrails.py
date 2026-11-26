@@ -737,3 +737,97 @@ def test_chat_receipt_intent_idempotency_missing_and_guardrail(tmp_path, monkeyp
     assert "no **approved**" in res_no_approved["reply"].lower()
     assert cloud_calls == []
 
+
+def test_chat_receipt_intent_case_insensitive_db_error_and_non_receipt_queries(tmp_path, monkeypatch):
+    import sqlite3
+    import sys
+    import types
+    from src.agent import orchestrator
+    from src.backend import db as db_mod
+
+    db_file = str(tmp_path / "receipt_round1.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", db_file)
+
+    db_mod.sync_inventory_from_records([
+        {
+            "sku_id": "SKU-001",
+            "product_name": "Anchor Full Cream Milk Powder 400g",
+            "category": "Dairy",
+            "current_stock": 3,
+            "min_safety_stock": 12,
+            "unit_cost_lkr": 1040.0,
+            "selling_price_lkr": 1250.0,
+            "expiry_date": None,
+        },
+    ])
+    # Stored lowercase PO ID + duplicate SKU row where only second row has product_name
+    db_mod.save_purchase_order({
+        "po_id": "po-20261127-low1",
+        "created_at": "2026-11-27 13:00:00",
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 5200.0,
+        "status": "APPROVED",
+        "rationale": "Lowercase PO ID test",
+        "items": [
+            {"sku_id": "SKU-999", "units_ordered": 2},
+            {"sku_id": "SKU-999", "product_name": "Special Tea Pack", "units_ordered": 3},
+        ],
+    })
+
+    cloud_calls = []
+    monkeypatch.setattr(orchestrator, "_get_api_key_and_model", lambda: ("fake-api-key", "gemini-2.5-flash"))
+    monkeypatch.setattr(orchestrator, "_GEMINI_COOLDOWN_UNTIL", 0.0)
+
+    class _BoomClient:
+        def __init__(self, *args, **kwargs):
+            cloud_calls.append("genai.Client")
+            raise AssertionError("Cloud LLM must not be called")
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _BoomClient
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    # 1. Case-insensitive lookup finds stored lowercase po_id even when user passes uppercase
+    res_lower = orchestrator.chat_with_stockwise_agent(
+        message="PO-20261127-LOW1 arrived",
+        state={},
+        strict_offline_mode=False,
+    )
+    assert res_lower["guardrail_triggered"] is False
+    assert res_lower["privacy_mode"] == "LOCAL_RECEIPT_PREVIEW"
+    assert res_lower["pending_receipt"]["po_id"] == "po-20261127-low1"
+    assert res_lower["pending_receipt"]["items"][0]["product_name"] == "Special Tea Pack"
+    assert res_lower["pending_receipt"]["items"][0]["units_ordered"] == 5
+
+    # 2. Negative non-receipt queries must bypass receipt preview completely
+    for non_receipt_msg in ("Why didn't you order Anchor Milk?", "Show me approved orders"):
+        assert orchestrator._detect_and_build_receipt_preview(non_receipt_msg, {}) is None
+
+    res_non_receipt = orchestrator.chat_with_stockwise_agent(
+        message="Why didn't you order Anchor Milk?",
+        state={"budget_lkr": 30000.0, "total_allocated_cost": 0.0, "deficits": [], "optimized_items": []},
+        strict_offline_mode=True,
+    )
+    assert res_non_receipt["privacy_mode"] == "STRICT_OFFLINE"
+    assert "pending_receipt" not in res_non_receipt
+
+    # 3. SQLite / JSON / IO errors degrade gracefully instead of crashing
+    def _raise_sqlite(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db_mod, "get_purchase_order", _raise_sqlite)
+    res_db_err = orchestrator.chat_with_stockwise_agent(
+        message="Order PO-20261127-LOW1 received",
+        state={},
+        strict_offline_mode=False,
+    )
+    assert res_db_err["guardrail_triggered"] is False
+    assert res_db_err["privacy_mode"] == "LOCAL_RECEIPT_PREVIEW"
+    assert res_db_err["pending_receipt"] is None
+    assert "unable to read purchase orders or inventory" in res_db_err["reply"].lower()
+    assert cloud_calls == []
+
+

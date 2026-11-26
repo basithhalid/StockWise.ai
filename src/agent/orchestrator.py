@@ -5,6 +5,7 @@ Google Gemini trade-off synthesis, tool orchestrator, and conversational retail 
 
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
@@ -339,6 +340,9 @@ def _build_pending_receipt_items(
             }
         else:
             entry = aggregated[sku_id]
+            raw_name = str(raw_item.get("product_name") or "").strip()
+            if entry["product_name"] == sku_id and raw_name:
+                entry["product_name"] = raw_name
             entry["units_ordered"] += units_ordered
             entry["received_qty"] = entry["units_ordered"]
             entry["projected_stock"] = entry["current_stock"] + entry["received_qty"]
@@ -361,31 +365,58 @@ def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Op
     except ImportError:
         from backend.db import get_purchase_order, list_purchase_orders, list_inventory_items
 
-    if po_match:
-        requested_po_id = po_match.group(1).upper()
-        po = get_purchase_order(requested_po_id)
-        if po is None:
-            approved_po_ids = [
-                str(o.get("po_id"))
-                for o in list_purchase_orders()
-                if o.get("status") == "APPROVED" and o.get("po_id")
-            ]
-            available_note = (
-                f" Available **APPROVED** purchase orders: {', '.join(approved_po_ids[:5])}."
-                if approved_po_ids
-                else " There are currently no **APPROVED** purchase orders awaiting receipt."
+    try:
+        if po_match:
+            raw_po_id = po_match.group(1)
+            requested_po_id = raw_po_id.upper()
+            po = get_purchase_order(requested_po_id)
+            if po is None and raw_po_id != requested_po_id:
+                po = get_purchase_order(raw_po_id)
+            if po is None:
+                recent_orders = list_purchase_orders(limit=200)
+                po = next(
+                    (
+                        o
+                        for o in recent_orders
+                        if str(o.get("po_id") or "").lower() == requested_po_id.lower()
+                    ),
+                    None,
+                )
+            else:
+                recent_orders = None
+
+            if po is None:
+                approved_po_ids = [
+                    str(o.get("po_id"))
+                    for o in (recent_orders or [])
+                    if o.get("status") == "APPROVED" and o.get("po_id")
+                ]
+                available_note = (
+                    f" Available **APPROVED** purchase orders: {', '.join(approved_po_ids[:5])}."
+                    if approved_po_ids
+                    else " There are currently no **APPROVED** purchase orders awaiting receipt."
+                )
+                return {
+                    "reply": f"I could not find purchase order **{requested_po_id}**.{available_note}",
+                    "pending_receipt": None,
+                }
+        else:
+            po = next(
+                (o for o in list_purchase_orders(limit=200) if o.get("status") == "APPROVED"),
+                None,
             )
-            return {
-                "reply": f"I could not find purchase order **{requested_po_id}**.{available_note}",
-                "pending_receipt": None,
-            }
-    else:
-        po = next((o for o in list_purchase_orders() if o.get("status") == "APPROVED"), None)
-        if po is None:
-            return {
-                "reply": "There are currently no **APPROVED** purchase orders awaiting receipt.",
-                "pending_receipt": None,
-            }
+            if po is None:
+                return {
+                    "reply": "There are currently no **APPROVED** purchase orders awaiting receipt.",
+                    "pending_receipt": None,
+                }
+
+        inv_rows = list_inventory_items()
+    except (sqlite3.Error, OSError, ValueError):
+        return {
+            "reply": "Unable to read purchase orders or inventory from local storage right now.",
+            "pending_receipt": None,
+        }
 
     po_id = str(po.get("po_id") or "")
     status = str(po.get("status") or "")
@@ -407,7 +438,6 @@ def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Op
             "pending_receipt": None,
         }
 
-    inv_rows = list_inventory_items()
     if not inv_rows:
         inv_rows = (state or {}).get("inventory_records") or []
     inv_by_sku = {
