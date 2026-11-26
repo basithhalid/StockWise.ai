@@ -6,6 +6,7 @@ Google Gemini trade-off synthesis, tool orchestrator, and conversational retail 
 import os
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
@@ -35,6 +36,22 @@ _RECEIPT_VERB_PATTERN = re.compile(
 _RECEIPT_PO_PATTERN = re.compile(r"\b(PO-[0-9A-Za-z-]+)\b", re.IGNORECASE)
 _RECEIPT_LATEST_PATTERN = re.compile(
     r"\b(?:latest|last|(?:most\s+)?recent)\s+(?:approved\s+)?order\b",
+    re.IGNORECASE,
+)
+_CSV_EXPORT_VERB_PATTERN = re.compile(
+    r"\b(?:generat\w*|export\w*|download\w*|creat\w*|mak\w*|build\w*|prepar\w*|give\s+me|get)\b",
+    re.IGNORECASE,
+)
+_CSV_EXPORT_EXPLICIT_VERB_PATTERN = re.compile(
+    r"\b(?:export\w*|download\w*)\b",
+    re.IGNORECASE,
+)
+_CSV_EXPORT_TARGET_PATTERN = re.compile(
+    r"(?:\bcsvs?\b|\b(?:sales\s+and\s+inventory|inventory\s+and\s+sales)\b(?:\s+\w+){0,2}\s+\b(?:files?|sheets?|reports?|snapshots?|exports?)\b)",
+    re.IGNORECASE,
+)
+_CSV_EXPORT_DOMAIN_PATTERN = re.compile(
+    r"\b(?:inventory|sales)\b",
     re.IGNORECASE,
 )
 
@@ -504,6 +521,65 @@ def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Op
     }
 
 
+def _detect_and_build_csv_export_preview(message: str, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Detects deterministic live CSV export intent and builds a read-only zero-cloud summary."""
+    _ = state
+    text = str(message or "").strip()
+    if not text:
+        return None
+
+    has_csv_target = bool(
+        _CSV_EXPORT_VERB_PATTERN.search(text) and _CSV_EXPORT_TARGET_PATTERN.search(text)
+    )
+    has_explicit_export = bool(
+        _CSV_EXPORT_EXPLICIT_VERB_PATTERN.search(text) and _CSV_EXPORT_DOMAIN_PATTERN.search(text)
+    )
+    if not (has_csv_target or has_explicit_export):
+        return None
+
+    try:
+        from src.backend.db import list_inventory_items, list_sales_records
+    except ImportError:
+        from backend.db import list_inventory_items, list_sales_records
+
+    try:
+        inv_rows = list_inventory_items()
+        sales_rows = list_sales_records()
+    except (sqlite3.Error, ValueError, OSError):
+        return {
+            "reply": "Unable to read live inventory or sales records from local storage right now.",
+            "csv_export": None,
+        }
+
+    if not inv_rows and not sales_rows:
+        return {
+            "reply": (
+                "No live inventory or sales rows are stored yet. "
+                "Run an analysis with sample data or upload CSVs first before exporting."
+            ),
+            "csv_export": None,
+        }
+
+    inv_count = len(inv_rows)
+    sales_count = len(sales_rows)
+    as_of = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "reply": (
+            f"Prepared live CSV exports from SQLite as of **{as_of}** "
+            f"(**{inv_count}** inventory SKU rows, **{sales_count}** sales rows). "
+            "Use the download buttons below to save `inventory_live.csv` and `sales_live.csv` "
+            "(0 bytes sent to cloud LLM)."
+        ),
+        "csv_export": {
+            "inventory_count": inv_count,
+            "sales_count": sales_count,
+            "as_of": as_of,
+            "inventory_url": "/api/export/inventory.csv",
+            "sales_url": "/api/export/sales.csv",
+        },
+    }
+
+
 def chat_with_stockwise_agent(
     message: str,
     state: Dict[str, Any],
@@ -541,6 +617,17 @@ def chat_with_stockwise_agent(
             "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_RECEIPT_PREVIEW",
             "masked_prompt_preview": "[LOCAL RECEIPT PREVIEW: 0 bytes sent to cloud LLM]",
             "pending_receipt": receipt_preview["pending_receipt"],
+        }
+
+    export_preview = _detect_and_build_csv_export_preview(cleaned_or_err, state)
+    if export_preview is not None:
+        return {
+            "reply": export_preview["reply"],
+            "guardrail_triggered": False,
+            "mode": "Strict Offline Private Copilot" if strict_offline_mode else "Local Live CSV Export",
+            "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_CSV_EXPORT",
+            "masked_prompt_preview": "[LOCAL CSV EXPORT: 0 bytes sent to cloud LLM]",
+            "csv_export": export_preview["csv_export"],
         }
 
     if strict_offline_mode:
