@@ -20,7 +20,8 @@ import json
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
 from src.agent.guardrails import sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import init_db, seed_suppliers_from_json, list_purchase_orders
+from src.backend.db import ensure_suppliers_seeded, list_purchase_orders
+from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
 from src.backend.po_generator import generate_expiry_promo_whatsapp
 
 st.set_page_config(
@@ -91,8 +92,7 @@ with st.sidebar:
                     st.error("Please upload your Past Sales CSV.")
                     st.stop()
 
-                init_db()
-                seed_suppliers_from_json("data/sample_suppliers.json")
+                ensure_suppliers_seeded("data/sample_suppliers.json")
 
                 state_output = run_restock_pipeline(
                     budget_lkr=budget_lkr,
@@ -305,6 +305,44 @@ else:
                 "recommendation": "Advice"
             })
             st.dataframe(ov_df[["Product", "Current Stock", "Extra Units", "Cash Tied Up (LKR)", "Advice"]], use_container_width=True, hide_index=True)
+
+        with st.expander("📱 Update Supplier Prices from WhatsApp"):
+            wa_msg = st.text_area(
+                "Paste supplier WhatsApp message",
+                placeholder="e.g. Kumara Wholesale: Milk powder back in stock 1035, Sugar 265, Dhal out of stock",
+            )
+            if st.button("Preview Changes", key="st_wa_preview_btn"):
+                if not wa_msg.strip():
+                    st.warning("Please paste a supplier message first.")
+                else:
+                    ensure_suppliers_seeded("data/sample_suppliers.json")
+                    inv_records = state.get("inventory_records", [])
+                    parsed = parse_whatsapp_supplier_update(wa_msg, inv_records)
+                    if parsed.get("guardrail_blocked"):
+                        st.session_state.pop("wa_proposed_updates", None)
+                        st.error(parsed.get("error", "Message blocked by safety check."))
+                    elif not parsed.get("proposed_updates"):
+                        st.session_state.pop("wa_proposed_updates", None)
+                        st.info("No matching product updates found in that message.")
+                    else:
+                        st.session_state.wa_proposed_updates = parsed["proposed_updates"]
+
+            proposed = st.session_state.get("wa_proposed_updates")
+            if proposed:
+                prev_df = pd.DataFrame(proposed)[
+                    ["product_name", "supplier_name", "old_price", "new_price", "new_in_stock"]
+                ].rename(columns={
+                    "product_name": "Product",
+                    "supplier_name": "Supplier",
+                    "old_price": "Old Price (LKR)",
+                    "new_price": "New Price (LKR)",
+                    "new_in_stock": "In Stock",
+                })
+                st.dataframe(prev_df, use_container_width=True, hide_index=True)
+                if st.button("✅ Confirm & Save Prices", key="st_wa_apply_btn"):
+                    saved = apply_supplier_updates(proposed)
+                    st.session_state.pop("wa_proposed_updates", None)
+                    st.success(f"Saved {saved} supplier price/stock update(s). Re-run 'Create My Shopping Plan' to recalculate.")
 
     # ---------------- TAB 4: EXPIRY & DISCOUNTS ----------------
     with tab4:

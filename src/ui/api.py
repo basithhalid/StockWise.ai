@@ -14,7 +14,7 @@ import pandas as pd
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Ensure project root and src are on sys.path
 UI_DIR = Path(__file__).resolve().parent
@@ -29,7 +29,7 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, _SHARED_PIPELINE
 from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input, sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import init_db, seed_suppliers_from_json, list_purchase_orders
+from src.backend.db import init_db, ensure_suppliers_seeded, list_purchase_orders
 from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
 from src.backend.po_generator import generate_expiry_promo_whatsapp
 from src.backend.rag import SupplierRAG
@@ -49,11 +49,12 @@ _LAST_ANALYZED_STATE: dict = {}
 
 
 def _ensure_seeded():
-    """Seeds SQLite from sample_suppliers.json if empty."""
-    init_db()
+    """Seeds SQLite from sample_suppliers.json only when supplier_items is empty."""
     suppliers_json = ROOT_DIR / "data" / "sample_suppliers.json"
     if suppliers_json.exists():
-        seed_suppliers_from_json(str(suppliers_json))
+        ensure_suppliers_seeded(str(suppliers_json))
+    else:
+        init_db()
 
 
 class DecisionRequest(BaseModel):
@@ -73,8 +74,15 @@ class SupplierParseRequest(BaseModel):
     raw_text: str
 
 
+class SupplierUpdateItem(BaseModel):
+    supplier_id: str = Field(..., min_length=1)
+    sku_id: str = Field(..., min_length=1)
+    new_price: float = Field(..., gt=0)
+    new_in_stock: bool
+
+
 class SupplierApplyRequest(BaseModel):
-    updates: List[Dict[str, Any]]
+    updates: List[SupplierUpdateItem]
 
 
 @app.get("/", include_in_schema=False)
@@ -137,7 +145,10 @@ async def analyze_restock(
     try:
         if inventory_csv is not None and inventory_csv.filename:
             inv_bytes = await inventory_csv.read()
-            inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
+            try:
+                inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
         elif use_sample_data:
             inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
         else:
@@ -145,7 +156,10 @@ async def analyze_restock(
 
         if sales_csv is not None and sales_csv.filename:
             sales_bytes = await sales_csv.read()
-            sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
+            try:
+                sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid sales CSV file: {exc}")
         elif use_sample_data:
             sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
         else:
@@ -285,7 +299,11 @@ def parse_supplier_whatsapp(req: SupplierParseRequest):
 def apply_supplier_whatsapp_updates(req: SupplierApplyRequest):
     """Applies confirmed WhatsApp supplier price and stock availability updates to SQLite."""
     _ensure_seeded()
-    count = apply_supplier_updates(req.updates)
+    try:
+        payload = [u.model_dump() if hasattr(u, "model_dump") else dict(u) for u in req.updates]
+        count = apply_supplier_updates(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return {"applied_count": count, "status": "updated"}
 
 

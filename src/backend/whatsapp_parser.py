@@ -8,7 +8,7 @@ import sqlite3
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Optional, Tuple
 
-from src.backend.db import DB_PATH, init_db
+from src.backend import db as db_mod
 from src.agent.guardrails import sanitize_merchant_input
 
 _SKU_STOP_WORDS = {
@@ -96,7 +96,7 @@ def _parse_clause_status_and_price(
 def parse_whatsapp_supplier_update(
     raw_text: str,
     inventory_records: List[Dict[str, Any]],
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Parses a messy WhatsApp supplier price/stock message into structured HITL update proposals.
@@ -105,8 +105,9 @@ def parse_whatsapp_supplier_update(
     if not is_safe:
         return {"guardrail_blocked": True, "error": cleaned_text, "proposed_updates": []}
 
-    init_db(db_path)
-    conn = sqlite3.connect(db_path)
+    resolved_path = db_mod._resolve_db_path(db_path)
+    db_mod.init_db(resolved_path)
+    conn = sqlite3.connect(resolved_path)
     try:
         conn.row_factory = sqlite3.Row
         suppliers = [
@@ -173,29 +174,43 @@ def parse_whatsapp_supplier_update(
     }
 
 
-def apply_supplier_updates(updates: List[Dict[str, Any]], db_path: str = DB_PATH) -> int:
+def apply_supplier_updates(updates: List[Dict[str, Any]], db_path: Optional[str] = None) -> int:
     """Persists merchant-approved supplier price and stock availability updates to SQLite."""
     if not updates:
         return 0
 
-    init_db(db_path)
-    conn = sqlite3.connect(db_path)
+    validated_rows: List[Tuple[float, int, str, str]] = []
+    for u in updates:
+        if not isinstance(u, dict):
+            raise ValueError("Each supplier update must be a dictionary.")
+        for required_key in ("supplier_id", "sku_id", "new_price", "new_in_stock"):
+            if required_key not in u:
+                raise ValueError(f"Missing required field '{required_key}' in supplier update.")
+        supplier_id = str(u["supplier_id"]).strip()
+        sku_id = str(u["sku_id"]).strip()
+        if not supplier_id or not sku_id:
+            raise ValueError("supplier_id and sku_id must be non-empty.")
+        new_price = float(u["new_price"])
+        if new_price <= 0:
+            raise ValueError("new_price must be greater than 0.")
+        if not isinstance(u["new_in_stock"], bool):
+            raise ValueError("new_in_stock must be a boolean.")
+        validated_rows.append((new_price, 1 if u["new_in_stock"] else 0, supplier_id, sku_id))
+
+    resolved_path = db_mod._resolve_db_path(db_path)
+    db_mod.init_db(resolved_path)
+    conn = sqlite3.connect(resolved_path)
     try:
         cursor = conn.cursor()
         count = 0
-        for u in updates:
+        for row_params in validated_rows:
             cursor.execute(
                 """
                 UPDATE supplier_items
                 SET unit_price_lkr = ?, in_stock = ?
                 WHERE supplier_id = ? AND sku_id = ?
                 """,
-                (
-                    float(u["new_price"]),
-                    1 if u["new_in_stock"] else 0,
-                    str(u["supplier_id"]),
-                    str(u["sku_id"]),
-                ),
+                row_params,
             )
             count += cursor.rowcount
         conn.commit()

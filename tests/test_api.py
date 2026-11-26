@@ -3,10 +3,27 @@ tests/test_api.py
 Automated integration tests for the FastAPI REST backend & modern UI endpoints (src/ui/api.py).
 """
 
+import sys
+import pytest
 from fastapi.testclient import TestClient
+from src.backend import db as db_mod
+from src.ui import api as api_mod
 from src.ui.api import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolate_test_db(tmp_path, monkeypatch):
+    """Prevents API tests from mutating the workspace stockwise.db."""
+    test_db = str(tmp_path / "test_stockwise.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", test_db)
+    monkeypatch.setattr(db_mod, "DB_PATH", test_db)
+    if "backend.db" in sys.modules:
+        monkeypatch.setattr(sys.modules["backend.db"], "DB_PATH", test_db)
+    api_mod._LAST_ANALYZED_STATE.clear()
+    yield
+    api_mod._LAST_ANALYZED_STATE.clear()
 
 
 def test_api_health_and_dashboard_html():
@@ -217,13 +234,13 @@ def test_api_orders_privacy_offline_and_whatsapp_endpoints():
 
     parse_res = client.post(
         "/api/suppliers/parse",
-        json={"raw_text": "Kumara Wholesale: Sugar 262"},
+        json={"raw_text": "Kumara Wholesale: Sugar 245"},
     )
     assert parse_res.status_code == 200
     proposed = parse_res.json()["proposed_updates"]
     assert len(proposed) == 1
     assert proposed[0]["sku_id"] == "SKU-002"
-    assert proposed[0]["new_price"] == 262.0
+    assert proposed[0]["new_price"] == 245.0
 
     apply_res = client.post(
         "/api/suppliers/apply",
@@ -231,7 +248,88 @@ def test_api_orders_privacy_offline_and_whatsapp_endpoints():
     )
     assert apply_res.status_code == 200
     assert apply_res.json()["status"] == "updated"
-    assert apply_res.json()["applied_count"] >= 1
+    assert apply_res.json()["applied_count"] == 1
+
+    # Also test stock availability flip (out-of-stock -> back in stock)
+    parse_milk = client.post(
+        "/api/suppliers/parse",
+        json={"raw_text": "Kumara Wholesale: Milk powder back in stock 1035"},
+    )
+    assert parse_milk.status_code == 200
+    apply_milk = client.post(
+        "/api/suppliers/apply",
+        json={"updates": parse_milk.json()["proposed_updates"]},
+    )
+    assert apply_milk.status_code == 200
+    assert apply_milk.json()["applied_count"] == 1
+
+    # 5. Re-running /api/analyze must preserve the WhatsApp supplier updates (not overwrite with seed JSON)
+    an2_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "api_opt2_2",
+        },
+    )
+    assert an2_res.status_code == 200
+    an2_state = an2_res.json()["state"]
+    sku2_item = next(i for i in an2_state["optimized_items"] if i["sku_id"] == "SKU-002")
+    assert sku2_item["supplier_id"] == "SUP-01"
+    assert sku2_item["unit_price_lkr"] == 245.0
+    sku1_quote = next(
+        q for q in an2_state["supplier_quotes"]
+        if q["sku_id"] == "SKU-001" and q["supplier_id"] == "SUP-01"
+    )
+    assert sku1_quote["in_stock"] == 1
+    assert sku1_quote["unit_price_lkr"] == 1035.0
+
+    # 6. Validation: malformed or non-positive new_price on /api/suppliers/apply returns HTTP 422
+    bad_apply_price = client.post(
+        "/api/suppliers/apply",
+        json={
+            "updates": [
+                {
+                    "supplier_id": "SUP-01",
+                    "sku_id": "SKU-001",
+                    "new_price": 0,
+                    "new_in_stock": True,
+                }
+            ]
+        },
+    )
+    assert bad_apply_price.status_code == 422
+
+    bad_apply_shape = client.post(
+        "/api/suppliers/apply",
+        json={"updates": [{"supplier_id": "SUP-01"}]},
+    )
+    assert bad_apply_shape.status_code == 422
+
+
+def test_api_analyze_rejects_malformed_csv_with_400():
+    bad_csv = b""
+    sales_csv = (
+        "date,sku_id,units_sold,revenue_lkr\n"
+        "2026-11-20,SKU-901,10,1500.0\n"
+    ).encode("utf-8")
+    res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 10000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "api_bad_csv",
+        },
+        files={
+            "inventory_csv": ("empty.csv", bad_csv, "text/csv"),
+            "sales_csv": ("sales.csv", sales_csv, "text/csv"),
+        },
+    )
+    assert res.status_code == 400
 
 
 def test_api_analyze_sanitizes_uploaded_csv_formulas():

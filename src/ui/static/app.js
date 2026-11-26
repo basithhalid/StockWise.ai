@@ -323,8 +323,8 @@ function renderDashboard(state) {
           : "";
         return `
         <tr class="hover:bg-slate-50">
-          <td class="py-3 px-4 font-semibold text-slate-900">${item.product_name}</td>
-          <td class="py-3 px-4 text-slate-600">${item.supplier_name}${note}</td>
+          <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(item.product_name)}</td>
+          <td class="py-3 px-4 text-slate-600">${escapedUserText(item.supplier_name)}${note}</td>
           <td class="py-3 px-4 text-right font-bold text-slate-900">${item.units_ordered} units</td>
           <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(item.unit_price_lkr)}</td>
           <td class="py-3 px-4 text-right font-bold text-emerald-700">LKR ${fmtLKR(item.total_cost_lkr)}</td>
@@ -343,7 +343,7 @@ function renderDashboard(state) {
           : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700">Low Stock</span>`;
       return `
       <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${d.product_name}</td>
+        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(d.product_name)}</td>
         <td class="py-3 px-4 text-right text-slate-700">${d.current_stock} units</td>
         <td class="py-3 px-4 text-right text-slate-600">${d.daily_velocity} / day</td>
         <td class="py-3 px-4 text-right font-bold ${d.days_left <= 2 ? "text-rose-600" : "text-slate-800"}">${d.days_left} days</td>
@@ -364,11 +364,11 @@ function renderDashboard(state) {
           : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">Steady</span>`;
       return `
       <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${t.product_name}</td>
+        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(t.product_name)}</td>
         <td class="py-3 px-4 text-right">${dirBadge}</td>
         <td class="py-3 px-4 text-right font-bold text-slate-800">${t.forecast_7d_units} units</td>
         <td class="py-3 px-4 text-right font-bold text-slate-800">${t.forecast_30d_units} units</td>
-        <td class="py-3 px-4 text-slate-600">${t.agent_insight}</td>
+        <td class="py-3 px-4 text-slate-600">${escapedUserText(t.agent_insight)}</td>
       </tr>`;
     })
     .join("");
@@ -380,11 +380,11 @@ function renderDashboard(state) {
     .map(
       (o) => `
       <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${o.product_name}</td>
+        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(o.product_name)}</td>
         <td class="py-3 px-4 text-right text-slate-700">${o.current_stock} units</td>
         <td class="py-3 px-4 text-right font-bold text-amber-700">+${o.excess_units} extra</td>
         <td class="py-3 px-4 text-right font-bold text-rose-600">LKR ${fmtLKR(o.tied_up_capital_lkr)}</td>
-        <td class="py-3 px-4 text-slate-600">${o.recommendation}</td>
+        <td class="py-3 px-4 text-slate-600">${escapedUserText(o.recommendation)}</td>
       </tr>`
     )
     .join("");
@@ -400,11 +400,11 @@ function renderDashboard(state) {
       return `
       <div class="rounded-2xl border ${boxStyle} p-4 space-y-2 shadow-sm">
         <div class="flex items-center justify-between">
-          <span class="text-sm font-bold text-slate-900">${e.product_name}</span>
+          <span class="text-sm font-bold text-slate-900">${escapedUserText(e.product_name)}</span>
           <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${badgeStyle}">${statusText}</span>
         </div>
-        <p class="text-xs text-slate-700 leading-relaxed">${e.agent_recommendation}</p>
-        <div class="text-xs font-semibold text-orange-900">💡 Tip: ${e.promotional_bundle}</div>
+        <p class="text-xs text-slate-700 leading-relaxed">${escapedUserText(e.agent_recommendation)}</p>
+        <div class="text-xs font-semibold text-orange-900">💡 Tip: ${escapedUserText(e.promotional_bundle)}</div>
       </div>`;
     })
     .join("");
@@ -415,13 +415,13 @@ function renderDashboard(state) {
       const statusText = e.days_to_expiry <= 0 ? "Expired" : `${e.days_to_expiry} day(s) left`;
       return `
       <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${e.product_name}</td>
-        <td class="py-3 px-4 text-slate-600">${e.expiry_date}</td>
+        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(e.product_name)}</td>
+        <td class="py-3 px-4 text-slate-600">${escapedUserText(e.expiry_date)}</td>
         <td class="py-3 px-4 text-center font-bold ${e.days_to_expiry <= 1 ? "text-rose-600" : "text-orange-600"}">${statusText}</td>
         <td class="py-3 px-4 text-right font-bold text-emerald-700">${e.recommended_discount_pct}% Off</td>
         <td class="py-3 px-4 text-right font-semibold text-slate-800">LKR ${fmtLKR(e.discounted_price_lkr)}</td>
         <td class="py-3 px-4 text-right font-bold text-rose-600">LKR ${fmtLKR(e.estimated_loss_lkr)}</td>
-        <td class="py-3 px-4 text-slate-600">${e.promotional_bundle}</td>
+        <td class="py-3 px-4 text-slate-600">${escapedUserText(e.promotional_bundle)}</td>
       </tr>`;
     })
     .join("");
@@ -433,10 +433,10 @@ function renderDashboard(state) {
       (p) => `
       <div class="rounded-2xl border border-purple-200 bg-purple-50 p-4 space-y-1.5 shadow-sm">
         <div class="flex items-center justify-between">
-          <span class="text-sm font-bold text-slate-900">${p.product_name}</span>
+          <span class="text-sm font-bold text-slate-900">${escapedUserText(p.product_name)}</span>
           <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-purple-100 text-purple-800">Low Profit: ${p.profit_margin_pct}%</span>
         </div>
-        <p class="text-xs text-slate-700 leading-relaxed">${p.agent_pricing_advice}</p>
+        <p class="text-xs text-slate-700 leading-relaxed">${escapedUserText(p.agent_pricing_advice)}</p>
       </div>`
     )
     .join("");
@@ -446,13 +446,13 @@ function renderDashboard(state) {
     .map(
       (p) => `
       <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${p.product_name}</td>
+        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(p.product_name)}</td>
         <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(p.unit_cost_lkr)}</td>
         <td class="py-3 px-4 text-right font-semibold text-slate-900">LKR ${fmtLKR(p.selling_price_lkr)}</td>
         <td class="py-3 px-4 text-right font-bold text-emerald-700">+LKR ${fmtLKR(p.unit_profit_lkr)}</td>
         <td class="py-3 px-4 text-right font-bold ${p.is_low_profitability ? "text-rose-600" : "text-emerald-700"}">${p.profit_margin_pct}%</td>
         <td class="py-3 px-4 text-right font-bold text-blue-700">LKR ${fmtLKR(p.recommended_selling_price_lkr)}</td>
-        <td class="py-3 px-4 text-slate-600">${p.profitable_combo_pairing}</td>
+        <td class="py-3 px-4 text-slate-600">${escapedUserText(p.profitable_combo_pairing)}</td>
       </tr>`
     )
     .join("");
@@ -518,7 +518,11 @@ function appendChatBubble(role, text, isGuardrail = false) {
 }
 
 function escapedUserText(t) {
-  return (t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(t ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function sendQuickChat(promptText) {

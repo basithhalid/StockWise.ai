@@ -3,6 +3,7 @@ src/backend/db.py
 SQLite catalog storage & multi-vendor quote comparator (stockwise.db).
 """
 
+import os
 import sqlite3
 import json
 from typing import List, Dict, Any, Optional
@@ -10,9 +11,17 @@ from typing import List, Dict, Any, Optional
 DB_PATH = "stockwise.db"
 
 
-def init_db(db_path: str = DB_PATH):
+def _resolve_db_path(db_path: Optional[str]) -> str:
+    """Resolves runtime DB_PATH so test monkeypatching of db.DB_PATH or STOCKWISE_DB_PATH takes effect."""
+    if db_path is not None:
+        return db_path
+    return os.getenv("STOCKWISE_DB_PATH") or DB_PATH
+
+
+def init_db(db_path: Optional[str] = None):
     """Initializes the SQLite schema."""
-    conn = sqlite3.connect(db_path)
+    resolved_path = _resolve_db_path(db_path)
+    conn = sqlite3.connect(resolved_path)
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -51,6 +60,7 @@ def init_db(db_path: str = DB_PATH):
                        INTEGER,
                        in_stock
                        BOOLEAN,
+                       UNIQUE (supplier_id, sku_id),
                        FOREIGN
                        KEY
                    (
@@ -60,6 +70,18 @@ def init_db(db_path: str = DB_PATH):
                        supplier_id
                    )
                        );
+                   """)
+
+    # Deduplicate legacy rows (if any) and guarantee UNIQUE(supplier_id, sku_id) on existing DBs
+    cursor.execute("""
+                   DELETE FROM supplier_items
+                   WHERE id NOT IN (
+                       SELECT MAX(id) FROM supplier_items GROUP BY supplier_id, sku_id
+                   )
+                   """)
+    cursor.execute("""
+                   CREATE UNIQUE INDEX IF NOT EXISTS idx_supplier_items_unique
+                   ON supplier_items(supplier_id, sku_id)
                    """)
 
     cursor.execute("""
@@ -83,13 +105,14 @@ def init_db(db_path: str = DB_PATH):
     conn.close()
 
 
-def seed_suppliers_from_json(json_path: str, db_path: str = DB_PATH):
+def seed_suppliers_from_json(json_path: str, db_path: Optional[str] = None):
     """Seeds supplier catalogs from sample_suppliers.json."""
-    init_db(db_path)
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(resolved_path)
     cursor = conn.cursor()
 
     for supp in data.get("suppliers", []):
@@ -105,8 +128,12 @@ def seed_suppliers_from_json(json_path: str, db_path: str = DB_PATH):
 
         for sku_id, item_info in supp.get("items", {}).items():
             cursor.execute("""
-            INSERT OR REPLACE INTO supplier_items (supplier_id, sku_id, unit_price_lkr, moq, in_stock)
+            INSERT INTO supplier_items (supplier_id, sku_id, unit_price_lkr, moq, in_stock)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(supplier_id, sku_id) DO UPDATE SET
+                unit_price_lkr = excluded.unit_price_lkr,
+                moq = excluded.moq,
+                in_stock = excluded.in_stock
             """, (
                 supp["supplier_id"],
                 sku_id,
@@ -119,7 +146,20 @@ def seed_suppliers_from_json(json_path: str, db_path: str = DB_PATH):
     conn.close()
 
 
-def compare_suppliers_for_skus(sku_ids: List[str], db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+def ensure_suppliers_seeded(json_path: str, db_path: Optional[str] = None) -> None:
+    """Initializes schema and seeds supplier_items only if the catalog is currently empty."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    conn = sqlite3.connect(resolved_path)
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM supplier_items").fetchone()[0]
+    finally:
+        conn.close()
+    if count == 0 and os.path.exists(json_path):
+        seed_suppliers_from_json(json_path, resolved_path)
+
+
+def compare_suppliers_for_skus(sku_ids: List[str], db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieves all supplier quotes for the requested SKUs, marking best available in-stock quotes.
     Automatically initializes schema if not already created.
@@ -127,20 +167,10 @@ def compare_suppliers_for_skus(sku_ids: List[str], db_path: str = DB_PATH) -> Li
     if not sku_ids:
         return []
 
-    init_db(db_path)
+    resolved_path = _resolve_db_path(db_path)
+    ensure_suppliers_seeded("data/sample_suppliers.json", resolved_path)
 
-    import os
-    if os.path.exists("data/sample_suppliers.json"):
-        # Check if table has data
-        check_conn = sqlite3.connect(db_path)
-        c = check_conn.cursor()
-        c.execute("SELECT COUNT(*) FROM supplier_items")
-        count = c.fetchone()[0]
-        check_conn.close()
-        if count == 0:
-            seed_suppliers_from_json("data/sample_suppliers.json", db_path)
-
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(resolved_path)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
@@ -166,10 +196,11 @@ def compare_suppliers_for_skus(sku_ids: List[str], db_path: str = DB_PATH) -> Li
     return rows
 
 
-def save_purchase_order(po_doc: Dict[str, Any], db_path: str = DB_PATH) -> None:
+def save_purchase_order(po_doc: Dict[str, Any], db_path: Optional[str] = None) -> None:
     """Persists an approved Purchase Order to SQLite."""
-    init_db(db_path)
-    conn = sqlite3.connect(db_path)
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    conn = sqlite3.connect(resolved_path)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -191,10 +222,11 @@ def save_purchase_order(po_doc: Dict[str, Any], db_path: str = DB_PATH) -> None:
     conn.close()
 
 
-def list_purchase_orders(limit: int = 20, db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+def list_purchase_orders(limit: int = 20, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """Retrieves saved Purchase Orders from SQLite ordered newest first."""
-    init_db(db_path)
-    conn = sqlite3.connect(db_path)
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    conn = sqlite3.connect(resolved_path)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute(
