@@ -2,7 +2,7 @@
 tests/test_optimizer.py
 Unit tests verifying strict budget caps and zero arithmetic hallucinations.
 """
-from src.forecasting.optimizer import optimize_purchasing_plan
+from src.forecasting.optimizer import optimize_purchasing_plan, extract_standing_rules_from_feedback
 
 def test_zero_budget_overrun_guarantee():
     budget = 15000.0
@@ -101,3 +101,137 @@ def test_merchant_feedback_overrides_moq_floor():
     assert "SKU-001" in allocated_map
     assert allocated_map["SKU-001"]["units_ordered"] == 2
     assert result["total_spent_lkr"] == 2120.0
+
+
+def test_merchant_rules_enforcement_and_feedback_override():
+    deficits = [
+        {
+            "sku_id": "SKU-A",
+            "product_name": "Red Rice",
+            "units_needed": 20,
+            "abc_tier": "A",
+            "urgency": "CRITICAL",
+            "current_stock": 0,
+            "min_safety_stock": 5,
+            "confidence_score": 82,
+            "confidence_level": "HIGH",
+            "projected_7d_range": {"min": 12.0, "max": 24.0},
+        },
+        {
+            "sku_id": "SKU-B",
+            "product_name": "White Sugar",
+            "units_needed": 20,
+            "abc_tier": "A",
+            "urgency": "HIGH",
+            "current_stock": 2,
+            "min_safety_stock": 5,
+        },
+    ]
+    quotes = [
+        {"sku_id": "SKU-A", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 200.0, "moq": 2, "in_stock": True},
+        {"sku_id": "SKU-A", "supplier_id": "SUP-02", "supplier_name": "Pettah Central", "unit_price_lkr": 240.0, "moq": 2, "in_stock": True},
+        {"sku_id": "SKU-B", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 150.0, "moq": 2, "in_stock": True},
+    ]
+    rules = [
+        {"sku_id": "SKU-A", "max_order_qty": 8, "preferred_supplier_id": "SUP-02", "blocked_supplier_id": None, "blocked_sku": False, "enabled": True},
+        {"sku_id": "SKU-B", "blocked_sku": True, "enabled": True},
+    ]
+
+    plan = optimize_purchasing_plan(budget_lkr=10000.0, deficits=deficits, supplier_quotes=quotes, merchant_rules=rules)
+    items_by_sku = {it["sku_id"]: it for it in plan["items"]}
+    assert "SKU-B" not in items_by_sku
+    assert items_by_sku["SKU-A"]["units_ordered"] == 8
+    assert items_by_sku["SKU-A"]["supplier_id"] == "SUP-02"
+    assert items_by_sku["SKU-A"]["confidence_score"] == 82
+    assert items_by_sku["SKU-A"]["confidence_level"] == "HIGH"
+    assert items_by_sku["SKU-A"]["projected_7d_range"] == {"min": 12.0, "max": 24.0}
+    assert len(plan["applied_rules"]) >= 2
+
+    # Explicit one-off feedback overrides standing max_order_qty for SKU-A
+    override_plan = optimize_purchasing_plan(
+        budget_lkr=10000.0,
+        deficits=deficits,
+        supplier_quotes=quotes,
+        merchant_feedback="set Red Rice to 12 units",
+        merchant_rules=rules,
+    )
+    override_by_sku = {it["sku_id"]: it for it in override_plan["items"]}
+    assert override_by_sku["SKU-A"]["units_ordered"] == 12
+
+
+def test_merchant_rules_blocked_supplier_and_preferred_fallback():
+    deficits = [
+        {"sku_id": "SKU-A", "product_name": "Red Rice", "units_needed": 10, "abc_tier": "A", "urgency": "CRITICAL"},
+        {"sku_id": "SKU-B", "product_name": "White Sugar", "units_needed": 10, "abc_tier": "A", "urgency": "HIGH"},
+        {"sku_id": "SKU-C", "product_name": "Mysore Dhal", "units_needed": 10, "abc_tier": "B", "urgency": "MEDIUM"},
+    ]
+    quotes = [
+        # SKU-A: SUP-01 is cheaper but blocked -> must use SUP-02
+        {"sku_id": "SKU-A", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 100.0, "moq": 2, "in_stock": True},
+        {"sku_id": "SKU-A", "supplier_id": "SUP-02", "supplier_name": "Pettah Central", "unit_price_lkr": 150.0, "moq": 2, "in_stock": True},
+        # SKU-B: preferred SUP-02 is out of stock -> fallback to cheapest feasible SUP-01
+        {"sku_id": "SKU-B", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 120.0, "moq": 2, "in_stock": True},
+        {"sku_id": "SKU-B", "supplier_id": "SUP-02", "supplier_name": "Pettah Central", "unit_price_lkr": 110.0, "moq": 2, "in_stock": False},
+        # SKU-C: only supplier is blocked -> skipped cleanly
+        {"sku_id": "SKU-C", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale", "unit_price_lkr": 130.0, "moq": 2, "in_stock": True},
+    ]
+    rules = [
+        {"sku_id": "SKU-A", "blocked_supplier_id": "SUP-01", "enabled": True},
+        {"sku_id": "SKU-B", "preferred_supplier_id": "SUP-02", "enabled": True},
+        {"sku_id": "SKU-C", "blocked_supplier_id": "SUP-01", "enabled": True},
+    ]
+    plan = optimize_purchasing_plan(budget_lkr=20000.0, deficits=deficits, supplier_quotes=quotes, merchant_rules=rules)
+    items_by_sku = {it["sku_id"]: it for it in plan["items"]}
+    assert items_by_sku["SKU-A"]["supplier_id"] == "SUP-02"
+    assert items_by_sku["SKU-B"]["supplier_id"] == "SUP-01"
+    assert "SKU-C" not in items_by_sku
+    assert any(r["sku_id"] == "SKU-B" and "fallback" in r["action"] for r in plan["applied_rules"])
+    assert any(r["sku_id"] == "SKU-C" and "blocked" in r["action"] for r in plan["applied_rules"])
+
+    empty_plan = optimize_purchasing_plan(budget_lkr=0.0, deficits=deficits, supplier_quotes=quotes, merchant_rules=rules)
+    assert empty_plan["applied_rules"] == []
+
+
+def test_extract_standing_rules_from_feedback():
+    inventory = [
+        {"sku_id": "SKU-002", "product_name": "White Sugar 1kg"},
+        {"sku_id": "SKU-004", "product_name": "Keeri Samba Rice 5kg"},
+        {"sku_id": "SKU-005", "product_name": "Farm Fresh Eggs"},
+    ]
+    quotes = [
+        {"supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors"},
+        {"supplier_id": "SUP-02", "supplier_name": "Pettah Central Traders"},
+    ]
+    rules = extract_standing_rules_from_feedback(
+        "cap Farm Fresh Eggs at 15, never order White Sugar, prefer Pettah Central for Eggs",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    by_sku = {r["sku_id"]: r for r in rules}
+    assert by_sku["SKU-005"]["max_order_qty"] == 15
+    assert by_sku["SKU-005"]["preferred_supplier_id"] == "SUP-02"
+    assert by_sku["SKU-005"].get("blocked_sku", False) is False
+    assert by_sku["SKU-002"]["blocked_sku"] is True
+
+    # Supplier-level block/avoid must NOT mark the SKU as blocked_sku=True
+    sup_rules = extract_standing_rules_from_feedback(
+        "avoid Kumara for Sugar; block SUP-01 for Rice; limit Rice to 6",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    sup_by_sku = {r["sku_id"]: r for r in sup_rules}
+    assert sup_by_sku["SKU-002"]["blocked_supplier_id"] == "SUP-01"
+    assert sup_by_sku["SKU-002"].get("blocked_sku", False) is False
+    assert sup_by_sku["SKU-004"]["blocked_supplier_id"] == "SUP-01"
+    assert sup_by_sku["SKU-004"]["max_order_qty"] == 6
+    assert sup_by_sku["SKU-004"].get("blocked_sku", False) is False
+
+    # Standalone SKU block still sets blocked_sku=True
+    sku_block = extract_standing_rules_from_feedback(
+        "block White Sugar",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    assert len(sku_block) == 1
+    assert sku_block[0]["sku_id"] == "SKU-002"
+    assert sku_block[0]["blocked_sku"] is True

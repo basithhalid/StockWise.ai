@@ -96,7 +96,8 @@ def run_restock_pipeline(
 def resume_pipeline_with_approval(
     approved: bool,
     rejection_reason: Optional[str] = None,
-    thread_id: str = "default_session"
+    thread_id: str = "default_session",
+    save_as_rule: bool = False,
 ) -> Dict[str, Any]:
     """
     Resumes the paused LangGraph workflow after merchant reviews the draft order.
@@ -109,7 +110,8 @@ def resume_pipeline_with_approval(
         config,
         {
             "is_approved": approved,
-            "rejection_reason": rejection_reason
+            "rejection_reason": rejection_reason,
+            "save_feedback_as_rule": bool(save_as_rule and not approved),
         },
         as_node="human_approval_gate"
     )

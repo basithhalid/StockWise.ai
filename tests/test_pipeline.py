@@ -3,11 +3,20 @@ tests/test_pipeline.py
 Tests LangGraph StateGraph execution and Human-in-the-Loop breakpoint.
 """
 import sys
+from pathlib import Path
 import pytest
 import pandas as pd
 from src.backend import db as db_mod
+from src.backend.db import (
+    seed_suppliers_from_json,
+    upsert_merchant_rule,
+    list_merchant_rules,
+    delete_merchant_rule,
+)
 from src.agent import runner as runner_mod
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture(autouse=True)
@@ -174,3 +183,63 @@ def test_create_checkpointer_logs_warning_and_falls_back_on_sqlite_error(monkeyp
 
     assert isinstance(saver, MemorySaver)
     assert any("MemorySaver" in rec.message for rec in caplog.records)
+
+
+def test_merchant_rules_crud_and_replan_persistence():
+    saved = upsert_merchant_rule({
+        "sku_id": "SKU-002",
+        "max_order_qty": 12,
+        "blocked_sku": False,
+        "preferred_supplier_id": "SUP-01",
+        "notes": "Keep sugar below 12",
+        "enabled": True,
+    })
+    assert saved["sku_id"] == "SKU-002"
+    assert saved["max_order_qty"] == 12
+    assert saved["blocked_sku"] is False
+    assert saved["enabled"] is True
+    assert len(list_merchant_rules()) == 1
+
+    upsert_merchant_rule({
+        "sku_id": "SKU-003",
+        "max_order_qty": 5,
+        "enabled": False,
+    })
+    assert len(list_merchant_rules(enabled_only=False)) == 2
+    assert len(list_merchant_rules(enabled_only=True)) == 1
+    assert delete_merchant_rule("SKU-003") is True
+    assert delete_merchant_rule("SKU-003") is False
+
+    with pytest.raises(ValueError):
+        upsert_merchant_rule({"sku_id": "   "})
+
+    with pytest.raises(ValueError):
+        upsert_merchant_rule({"sku_id": "SKU-002", "max_order_qty": 0})
+
+    with pytest.raises(ValueError):
+        upsert_merchant_rule({"sku_id": "SKU-002", "preferred_supplier_id": "SUP-01", "blocked_supplier_id": "SUP-01"})
+
+    inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+    seed_suppliers_from_json(str(ROOT_DIR / "data" / "sample_suppliers.json"))
+
+    tid = "test_rule_replan_session"
+    run_restock_pipeline(
+        budget_lkr=30000.0,
+        inventory_records=inv_df.to_dict(orient="records"),
+        sales_records=sales_df.to_dict(orient="records"),
+        thread_id=tid,
+    )
+    resumed = resume_pipeline_with_approval(
+        approved=False,
+        rejection_reason="cap White Sugar at 10",
+        thread_id=tid,
+        save_as_rule=True,
+    )
+    sugar_rules = [r for r in list_merchant_rules() if r["sku_id"] == "SKU-002"]
+    assert sugar_rules and sugar_rules[0]["max_order_qty"] == 10
+    assert resumed.get("save_feedback_as_rule") is False
+    assert isinstance(resumed.get("applied_rules"), list)
+    sugar_items = [it for it in resumed["optimized_items"] if it["sku_id"] == "SKU-002"]
+    assert not sugar_items or sugar_items[0]["units_ordered"] <= 10
+    assert delete_merchant_rule("SKU-002") is True

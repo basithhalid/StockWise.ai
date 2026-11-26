@@ -7,6 +7,7 @@ import contextlib
 import os
 import sqlite3
 import json
+from datetime import datetime
 from typing import List, Dict, Any, Optional
 
 DB_PATH = "stockwise.db"
@@ -101,6 +102,20 @@ def init_db(db_path: Optional[str] = None):
             cursor.execute("ALTER TABLE purchase_orders ADD COLUMN items_json TEXT;")
         except sqlite3.OperationalError:
             pass
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS merchant_rules
+                       (
+                           sku_id TEXT PRIMARY KEY,
+                           max_order_qty INTEGER,
+                           blocked_sku INTEGER NOT NULL DEFAULT 0,
+                           preferred_supplier_id TEXT,
+                           blocked_supplier_id TEXT,
+                           notes TEXT,
+                           enabled INTEGER NOT NULL DEFAULT 1,
+                           updated_at TEXT NOT NULL
+                       );
+                       """)
 
         conn.commit()
 
@@ -238,3 +253,132 @@ def list_purchase_orders(limit: int = 20, db_path: Optional[str] = None) -> List
             d["items"] = json.loads(raw_items) if raw_items else []
             rows.append(d)
         return rows
+
+
+def _normalize_merchant_rule_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Converts a raw SQLite merchant_rules row into typed Python values."""
+    raw_max = row.get("max_order_qty")
+    return {
+        "sku_id": str(row["sku_id"]),
+        "max_order_qty": int(raw_max) if raw_max is not None else None,
+        "blocked_sku": bool(row.get("blocked_sku", 0)),
+        "preferred_supplier_id": row.get("preferred_supplier_id") or None,
+        "blocked_supplier_id": row.get("blocked_supplier_id") or None,
+        "notes": row.get("notes") or None,
+        "enabled": bool(row.get("enabled", 1)),
+        "updated_at": str(row.get("updated_at", "")),
+    }
+
+
+def upsert_merchant_rule(rule: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Validates and inserts or updates a standing per-SKU procurement rule."""
+    sku_id = str(rule.get("sku_id") or "").strip()
+    if not sku_id:
+        raise ValueError("sku_id must be a non-empty string.")
+
+    raw_max = rule.get("max_order_qty")
+    if raw_max is None or raw_max == "":
+        max_order_qty: Optional[int] = None
+    else:
+        if isinstance(raw_max, bool):
+            raise ValueError("max_order_qty must be a positive integer.")
+        try:
+            max_order_qty = int(raw_max)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_order_qty must be a positive integer.") from exc
+        if max_order_qty <= 0:
+            raise ValueError("max_order_qty must be greater than 0.")
+
+    pref_raw = rule.get("preferred_supplier_id")
+    preferred_supplier_id = str(pref_raw).strip() if pref_raw is not None and str(pref_raw).strip() else None
+
+    blk_raw = rule.get("blocked_supplier_id")
+    blocked_supplier_id = str(blk_raw).strip() if blk_raw is not None and str(blk_raw).strip() else None
+
+    if preferred_supplier_id and blocked_supplier_id and preferred_supplier_id == blocked_supplier_id:
+        raise ValueError("preferred_supplier_id and blocked_supplier_id cannot be the same supplier.")
+
+    blocked_sku = bool(rule.get("blocked_sku", False))
+    enabled = bool(rule.get("enabled", True))
+    notes_raw = rule.get("notes")
+    notes = str(notes_raw).strip() if notes_raw is not None and str(notes_raw).strip() else None
+    updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO merchant_rules (
+                sku_id, max_order_qty, blocked_sku, preferred_supplier_id,
+                blocked_supplier_id, notes, enabled, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sku_id) DO UPDATE SET
+                max_order_qty = excluded.max_order_qty,
+                blocked_sku = excluded.blocked_sku,
+                preferred_supplier_id = excluded.preferred_supplier_id,
+                blocked_supplier_id = excluded.blocked_supplier_id,
+                notes = excluded.notes,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            """,
+            (
+                sku_id,
+                max_order_qty,
+                1 if blocked_sku else 0,
+                preferred_supplier_id,
+                blocked_supplier_id,
+                notes,
+                1 if enabled else 0,
+                updated_at,
+            ),
+        )
+        conn.commit()
+
+    return {
+        "sku_id": sku_id,
+        "max_order_qty": max_order_qty,
+        "blocked_sku": blocked_sku,
+        "preferred_supplier_id": preferred_supplier_id,
+        "blocked_supplier_id": blocked_supplier_id,
+        "notes": notes,
+        "enabled": enabled,
+        "updated_at": updated_at,
+    }
+
+
+def list_merchant_rules(enabled_only: bool = False, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Lists standing merchant rules ordered newest-updated first."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        where_clause = "WHERE enabled = 1" if enabled_only else ""
+        cursor.execute(
+            f"""
+            SELECT sku_id, max_order_qty, blocked_sku, preferred_supplier_id,
+                   blocked_supplier_id, notes, enabled, updated_at
+            FROM merchant_rules
+            {where_clause}
+            ORDER BY updated_at DESC, sku_id ASC
+            """
+        )
+        return [_normalize_merchant_rule_row(dict(row)) for row in cursor.fetchall()]
+
+
+def delete_merchant_rule(sku_id: str, db_path: Optional[str] = None) -> bool:
+    """Deletes a standing merchant rule by sku_id, returning True if a row was removed."""
+    cleaned = str(sku_id or "").strip()
+    if not cleaned:
+        return False
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM merchant_rules WHERE sku_id = ?", (cleaned,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        return deleted

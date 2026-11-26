@@ -41,8 +41,13 @@ from forecasting.analyzer import (
     analyze_expiry_and_waste_risk,
     analyze_profitability_and_pricing,
 )
-from forecasting.optimizer import optimize_purchasing_plan
-from backend.db import compare_suppliers_for_skus, save_purchase_order
+from forecasting.optimizer import optimize_purchasing_plan, extract_standing_rules_from_feedback
+from backend.db import (
+    compare_suppliers_for_skus,
+    save_purchase_order,
+    list_merchant_rules,
+    upsert_merchant_rule,
+)
 from backend.rag import SupplierRAG
 from backend.po_generator import generate_purchase_order_document
 
@@ -142,19 +147,22 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
 def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
     """
     Step 3: Deterministic SciPy Knapsack Optimization strictly within available budget.
-    Incorporates merchant replanning feedback, previous order quantities, and expiry caps.
+    Incorporates standing merchant rules, merchant replanning feedback, previous order quantities, and expiry caps.
     """
+    rules = list_merchant_rules(enabled_only=True)
     plan = optimize_purchasing_plan(
         budget_lkr=state.budget_lkr,
         deficits=state.deficits,
         supplier_quotes=state.supplier_quotes,
         merchant_feedback=state.rejection_reason,
         previous_allocations=state.optimized_items,
-        expiry_alerts=state.expiry_alerts
+        expiry_alerts=state.expiry_alerts,
+        merchant_rules=rules,
     )
     return {
         "optimized_items": plan.get("items", []),
-        "total_allocated_cost": plan.get("total_spent_lkr", 0.0)
+        "total_allocated_cost": plan.get("total_spent_lkr", 0.0),
+        "applied_rules": plan.get("applied_rules", []),
     }
 
 
@@ -213,14 +221,39 @@ def export_order_node(state: RestockState) -> Dict[str, Any]:
 
 def replan_node(state: RestockState) -> Dict[str, Any]:
     """
-    Adaptive Replanning Node: Handles merchant modifications or budget adjustments.
+    Adaptive Replanning Node: Handles merchant modifications, optionally saves standing rules,
+    and resets save_feedback_as_rule for subsequent cycles.
     """
     sanitized_ok, clean_reason = sanitize_merchant_input(state.rejection_reason or "")
     new_cycles = state.replanning_cycles + 1
-    return {
+    logs = list(getattr(state, "logs", None) or [])
+    logs_updated = False
+
+    if sanitized_ok and state.save_feedback_as_rule and clean_reason.strip():
+        try:
+            extracted_rules = extract_standing_rules_from_feedback(
+                clean_reason,
+                state.inventory_records,
+                state.supplier_quotes,
+            )
+            for rule in extracted_rules:
+                upsert_merchant_rule(rule)
+            if extracted_rules:
+                logs.append(f"Saved {len(extracted_rules)} standing merchant rule(s) from feedback.")
+                logs_updated = True
+        except Exception as exc:
+            logger.exception("Failed to extract or persist standing merchant rules from feedback")
+            logs.append(f"Warning: failed to persist standing merchant rule(s): {exc}")
+            logs_updated = True
+
+    result: Dict[str, Any] = {
         "replanning_cycles": new_cycles,
-        "rejection_reason": clean_reason if sanitized_ok else "Invalid feedback"
+        "rejection_reason": clean_reason if sanitized_ok else "Invalid feedback",
+        "save_feedback_as_rule": False,
     }
+    if logs_updated:
+        result["logs"] = logs
+    return result
 
 
 # ---------------------------------------------------------

@@ -87,6 +87,7 @@ class RestockState(BaseModel):
     # 3. Optimization & Reasoning State
     optimized_items: List[Dict[str, Any]] = Field(default_factory=list)
     total_allocated_cost: float = 0.0
+    applied_rules: List[Dict[str, Any]] = Field(default_factory=list)
     agent_rationale: str = ""
     replanning_cycles: int = 0
     max_replanning_cycles: int = 3
@@ -94,6 +95,8 @@ class RestockState(BaseModel):
     # 4. Human-in-the-Loop & Final PO
     is_approved: bool = False
     rejection_reason: Optional[str] = None
+    save_feedback_as_rule: bool = False
+    audit_report: Optional[Dict[str, Any]] = None
     final_purchase_order: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
     logs: List[str] = Field(default_factory=list)
