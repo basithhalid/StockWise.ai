@@ -30,32 +30,74 @@ def test_zero_budget_overrun_guarantee():
     assert "SKU-001" in sku_ids_allocated
 
 
-def test_moq_semi_continuous_enforcement_and_perishability_cap():
-    budget = 5000.0
+def test_perishability_cap_skips_safe_stock_allows_low_stock():
+    budget = 20000.0
     deficits = [
-        {"sku_id": "SKU-001", "product_name": "Anchor Milk", "current_stock": 2, "min_safety_stock": 12, "units_needed": 10, "abc_tier": "A", "urgency": "CRITICAL"},
-        {"sku_id": "SKU-006", "product_name": "Maliban Biscuit", "current_stock": 2, "min_safety_stock": 10, "units_needed": 3, "abc_tier": "B", "urgency": "HIGH"},
-        {"sku_id": "SKU-010", "product_name": "MD Tomato Sauce", "current_stock": 18, "min_safety_stock": 8, "units_needed": 5, "abc_tier": "C", "urgency": "MEDIUM"},
+        {"sku_id": "SKU-010", "product_name": "MD Tomato Sauce", "current_stock": 18, "min_safety_stock": 8, "units_needed": 5, "abc_tier": "A", "urgency": "CRITICAL"},
+        {"sku_id": "SKU-011", "product_name": "Fresh Curd", "current_stock": 2, "min_safety_stock": 8, "units_needed": 6, "abc_tier": "B", "urgency": "HIGH"},
     ]
     quotes = [
-        {"sku_id": "SKU-001", "supplier_id": "SUP-02", "supplier_name": "Pettah", "unit_price_lkr": 1060.0, "moq": 4, "in_stock": True},
-        {"sku_id": "SKU-006", "supplier_id": "SUP-01", "supplier_name": "Kumara", "unit_price_lkr": 275.0, "moq": 10, "in_stock": True},
         {"sku_id": "SKU-010", "supplier_id": "SUP-01", "supplier_name": "Kumara", "unit_price_lkr": 370.0, "moq": 4, "in_stock": True},
+        {"sku_id": "SKU-011", "supplier_id": "SUP-01", "supplier_name": "Kumara", "unit_price_lkr": 400.0, "moq": 4, "in_stock": True},
     ]
     expiry_alerts = [
-        {"sku_id": "SKU-010", "days_to_expiry": 2, "current_stock": 18}
+        {"sku_id": "SKU-010", "days_to_expiry": 2, "current_stock": 18},
+        {"sku_id": "SKU-011", "days_to_expiry": 2, "current_stock": 2},
     ]
 
     result = optimize_purchasing_plan(budget, deficits, quotes, expiry_alerts=expiry_alerts)
     assert result["total_spent_lkr"] <= budget
     allocated_map = {item["sku_id"]: item for item in result["items"]}
 
-    # SKU-001 has moq=4 and units_needed=10 -> if ordered, must be >= 4
-    assert "SKU-001" in allocated_map
-    assert allocated_map["SKU-001"]["units_ordered"] >= 4
+    # SKU-010 is easily affordable (4 * 370 = 1480 <= remaining budget), but skipped due to expiry <= 3d & safe stock met
+    assert "SKU-010" not in allocated_map
 
-    # SKU-006 only needs 3 units, which is < moq (10) -> must NOT violate MOQ by ordering 3
+    # SKU-011 is also expiring <= 3d, but current_stock (2) < min_safety_stock (8) -> allowed to restock
+    assert "SKU-011" in allocated_map
+    assert allocated_map["SKU-011"]["units_ordered"] == 6
+
+
+def test_moq_semi_continuous_milp_indicator_enforcement():
+    budget = 5000.0
+    deficits = [
+        {"sku_id": "SKU-001", "product_name": "Anchor Milk", "current_stock": 2, "min_safety_stock": 12, "units_needed": 4, "abc_tier": "A", "urgency": "CRITICAL"},
+        {"sku_id": "SKU-006", "product_name": "Maliban Biscuit", "current_stock": 2, "min_safety_stock": 12, "units_needed": 10, "abc_tier": "B", "urgency": "HIGH"},
+    ]
+    quotes = [
+        {"sku_id": "SKU-001", "supplier_id": "SUP-02", "supplier_name": "Pettah", "unit_price_lkr": 1000.0, "moq": 4, "in_stock": True},
+        {"sku_id": "SKU-006", "supplier_id": "SUP-01", "supplier_name": "Kumara", "unit_price_lkr": 300.0, "moq": 5, "in_stock": True},
+    ]
+
+    result = optimize_purchasing_plan(budget, deficits, quotes)
+    assert result["total_spent_lkr"] <= budget
+    allocated_map = {item["sku_id"]: item for item in result["items"]}
+
+    # SKU-001 takes 4 units (4000 LKR), leaving 1000 LKR remaining budget
+    assert "SKU-001" in allocated_map
+    assert allocated_map["SKU-001"]["units_ordered"] == 4
+
+    # SKU-006 passed pre-MILP (units_needed=10 >= moq=5) and 1 unit (300) fits in 1000 LKR,
+    # but 5 units (1500) exceeds remaining budget -> 2n MILP indicator forces x=0 instead of partial < MOQ
     assert "SKU-006" not in allocated_map
 
-    # SKU-010 has days_to_expiry <= 3 and current_stock (18) >= min_safety_stock (8) -> skipped
-    assert "SKU-010" not in allocated_map
+
+def test_merchant_feedback_overrides_moq_floor():
+    budget = 5000.0
+    deficits = [
+        {"sku_id": "SKU-001", "product_name": "Anchor Milk", "current_stock": 2, "min_safety_stock": 12, "units_needed": 10, "abc_tier": "A", "urgency": "CRITICAL"},
+    ]
+    quotes = [
+        {"sku_id": "SKU-001", "supplier_id": "SUP-02", "supplier_name": "Pettah", "unit_price_lkr": 1060.0, "moq": 4, "in_stock": True},
+    ]
+
+    result = optimize_purchasing_plan(
+        budget,
+        deficits,
+        quotes,
+        merchant_feedback="set Anchor Milk to 2 units",
+    )
+    assert result["total_spent_lkr"] <= budget
+    allocated_map = {item["sku_id"]: item for item in result["items"]}
+    assert "SKU-001" in allocated_map
+    assert allocated_map["SKU-001"]["units_ordered"] == 2
+    assert result["total_spent_lkr"] == 2120.0
