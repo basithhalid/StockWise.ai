@@ -134,14 +134,15 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
 def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
     """
     Step 3: Deterministic SciPy Knapsack Optimization strictly within available budget.
-    Incorporates merchant replanning feedback and previous order quantities if rejection_reason is present.
+    Incorporates merchant replanning feedback, previous order quantities, and expiry caps.
     """
     plan = optimize_purchasing_plan(
         budget_lkr=state.budget_lkr,
         deficits=state.deficits,
         supplier_quotes=state.supplier_quotes,
         merchant_feedback=state.rejection_reason,
-        previous_allocations=state.optimized_items
+        previous_allocations=state.optimized_items,
+        expiry_alerts=state.expiry_alerts
     )
     return {
         "optimized_items": plan.get("items", []),
