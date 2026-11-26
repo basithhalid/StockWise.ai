@@ -6,12 +6,17 @@ SQLite catalog storage & multi-vendor quote comparator (stockwise.db).
 import contextlib
 import json
 import math
+import numbers
 import os
 import sqlite3
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 DB_PATH = "stockwise.db"
+
+
+class OrderConflictError(ValueError):
+    """Raised when a purchase order cannot transition to RECEIVED due to a status conflict."""
 
 
 def _resolve_db_path(db_path: Optional[str]) -> str:
@@ -92,6 +97,7 @@ def init_db(db_path: Optional[str] = None):
                        (
                            po_id TEXT PRIMARY KEY,
                            created_at TEXT,
+                           received_at TEXT,
                            budget_lkr REAL,
                            total_spent_lkr REAL,
                            status TEXT,
@@ -103,6 +109,25 @@ def init_db(db_path: Optional[str] = None):
             cursor.execute("ALTER TABLE purchase_orders ADD COLUMN items_json TEXT;")
         except sqlite3.OperationalError:
             pass
+        try:
+            cursor.execute("ALTER TABLE purchase_orders ADD COLUMN received_at TEXT;")
+        except sqlite3.OperationalError:
+            pass
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS inventory_items
+                       (
+                           sku_id TEXT PRIMARY KEY,
+                           product_name TEXT NOT NULL,
+                           category TEXT,
+                           current_stock INTEGER NOT NULL,
+                           min_safety_stock INTEGER NOT NULL,
+                           unit_cost_lkr REAL NOT NULL,
+                           selling_price_lkr REAL NOT NULL,
+                           expiry_date TEXT,
+                           updated_at TEXT NOT NULL
+                       );
+                       """)
 
         cursor.execute("""
                        CREATE TABLE IF NOT EXISTS merchant_rules
@@ -223,6 +248,160 @@ def compare_suppliers_for_skus(sku_ids: List[str], db_path: Optional[str] = None
         return [dict(row) for row in cursor.fetchall()]
 
 
+def _normalize_optional_text(value: Any) -> Optional[str]:
+    """Converts None, NaN, NaT, or blank strings into None; strips non-empty strings."""
+    if value is None:
+        return None
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        if math.isnan(float(value)):
+            return None
+    text = str(value).strip()
+    if text.lower() in {"", "nan", "nat", "none", "<na>"}:
+        return None
+    return text
+
+
+def _coerce_non_negative_int(value: Any, field_name: str, sku_id: str) -> int:
+    """Coerces an integer-valued non-negative quantity, rejecting bool, NaN, and negatives."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+    if isinstance(value, numbers.Integral):
+        result = int(value)
+    elif isinstance(value, numbers.Real):
+        numeric = float(value)
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+        result = int(numeric)
+    elif isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned or not cleaned.isdigit():
+            raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+        result = int(cleaned)
+    else:
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+    if result < 0:
+        raise ValueError(f"Negative {field_name} for {sku_id}: {value!r}")
+    return result
+
+
+def _coerce_non_negative_float(value: Any, field_name: str, sku_id: str) -> float:
+    """Coerces a finite non-negative float, rejecting bool, None, NaN, and negatives."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}") from exc
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+    return numeric
+
+
+def _parse_strict_non_negative_int(value: Any, field_name: str, sku_id: str) -> int:
+    """Strictly validates a non-boolean non-negative integer for PO receipt adjustments."""
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"Invalid {field_name} for {sku_id}: {value!r}")
+    result = int(value)
+    if result < 0:
+        raise ValueError(f"Negative {field_name} for {sku_id}: {value!r}")
+    return result
+
+
+def sync_inventory_from_records(records: List[Dict[str, Any]], db_path: Optional[str] = None) -> int:
+    """Replaces all inventory_items rows atomically from sanitized inventory record dicts."""
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sanitized_rows: List[Tuple[Any, ...]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid inventory record: {rec!r}")
+        sku_id = _normalize_optional_text(rec.get("sku_id"))
+        if not sku_id:
+            raise ValueError("Inventory record missing required sku_id.")
+        product_name = _normalize_optional_text(rec.get("product_name"))
+        if not product_name:
+            raise ValueError(f"Inventory record {sku_id} missing required product_name.")
+        category = _normalize_optional_text(rec.get("category"))
+        current_stock = _coerce_non_negative_int(rec.get("current_stock"), "current_stock", sku_id)
+        min_safety_stock = _coerce_non_negative_int(rec.get("min_safety_stock"), "min_safety_stock", sku_id)
+        unit_cost_lkr = _coerce_non_negative_float(rec.get("unit_cost_lkr"), "unit_cost_lkr", sku_id)
+        selling_price_lkr = _coerce_non_negative_float(rec.get("selling_price_lkr"), "selling_price_lkr", sku_id)
+        expiry_date = _normalize_optional_text(rec.get("expiry_date"))
+        sanitized_rows.append(
+            (
+                sku_id,
+                product_name,
+                category,
+                current_stock,
+                min_safety_stock,
+                unit_cost_lkr,
+                selling_price_lkr,
+                expiry_date,
+                now_ts,
+            )
+        )
+
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM inventory_items")
+            if sanitized_rows:
+                cursor.executemany(
+                    """
+                    INSERT INTO inventory_items (
+                        sku_id, product_name, category, current_stock,
+                        min_safety_stock, unit_cost_lkr, selling_price_lkr,
+                        expiry_date, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    sanitized_rows,
+                )
+    return len(sanitized_rows)
+
+
+def ensure_inventory_seeded(csv_path: str, db_path: Optional[str] = None) -> None:
+    """Initializes schema and seeds inventory_items once from csv_path if the table is empty."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM inventory_items").fetchone()[0]
+    if count == 0 and csv_path and os.path.exists(csv_path):
+        import pandas as pd
+        from src.agent.guardrails import sanitize_csv_dataframe
+
+        inv_df = sanitize_csv_dataframe(pd.read_csv(csv_path))
+        sync_inventory_from_records(inv_df.to_dict(orient="records"), db_path=resolved_path)
+
+
+def list_inventory_items(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Retrieves live inventory items ordered by sku_id ASC."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT sku_id, product_name, category, current_stock,
+                   min_safety_stock, unit_cost_lkr, selling_price_lkr,
+                   expiry_date, updated_at
+            FROM inventory_items
+            ORDER BY sku_id ASC
+            """
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def _deserialize_purchase_order_row(row: sqlite3.Row) -> Dict[str, Any]:
+    """Converts a SQLite purchase_orders row into a PO dictionary with parsed items."""
+    d = dict(row)
+    raw_items = d.pop("items_json", None)
+    d["items"] = json.loads(raw_items) if raw_items else []
+    return d
+
+
 def save_purchase_order(po_doc: Dict[str, Any], db_path: Optional[str] = None) -> None:
     """Persists an approved Purchase Order to SQLite."""
     resolved_path = _resolve_db_path(db_path)
@@ -232,12 +411,13 @@ def save_purchase_order(po_doc: Dict[str, Any], db_path: Optional[str] = None) -
         cursor.execute(
             """
             INSERT OR REPLACE INTO purchase_orders
-                (po_id, created_at, budget_lkr, total_spent_lkr, status, rationale, items_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(po_doc.get("po_id", "")),
                 str(po_doc.get("created_at", "")),
+                po_doc.get("received_at"),
                 float(po_doc.get("budget_limit_lkr") or 0.0),
                 float(po_doc.get("total_spent_lkr") or 0.0),
                 str(po_doc.get("status", "APPROVED")),
@@ -246,6 +426,28 @@ def save_purchase_order(po_doc: Dict[str, Any], db_path: Optional[str] = None) -
             )
         )
         conn.commit()
+
+
+def get_purchase_order(po_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetches a single Purchase Order by po_id, or None if not found."""
+    cleaned_po_id = str(po_id or "").strip()
+    if not cleaned_po_id:
+        return None
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json
+            FROM purchase_orders
+            WHERE po_id = ?
+            """,
+            (cleaned_po_id,),
+        )
+        row = cursor.fetchone()
+        return _deserialize_purchase_order_row(row) if row is not None else None
 
 
 def list_purchase_orders(limit: int = 20, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -257,20 +459,131 @@ def list_purchase_orders(limit: int = 20, db_path: Optional[str] = None) -> List
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT po_id, created_at, budget_lkr, total_spent_lkr, status, rationale, items_json
+            SELECT po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json
             FROM purchase_orders
             ORDER BY created_at DESC, rowid DESC
             LIMIT ?
             """,
             (limit,)
         )
-        rows = []
-        for row in cursor.fetchall():
-            d = dict(row)
-            raw_items = d.pop("items_json", None)
-            d["items"] = json.loads(raw_items) if raw_items else []
-            rows.append(d)
-        return rows
+        return [_deserialize_purchase_order_row(row) for row in cursor.fetchall()]
+
+
+def receive_purchase_order(
+    po_id: str,
+    adjustments: Optional[List[Dict[str, Any]]] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically transitions an APPROVED PO to RECEIVED and updates inventory_items stock."""
+    cleaned_po_id = str(po_id or "").strip()
+    if not cleaned_po_id:
+        raise KeyError(po_id)
+
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT po_id, created_at, received_at, budget_lkr, total_spent_lkr, status, rationale, items_json
+                FROM purchase_orders
+                WHERE po_id = ?
+                """,
+                (cleaned_po_id,),
+            )
+            po_row = cursor.fetchone()
+            if po_row is None:
+                raise KeyError(cleaned_po_id)
+
+            po = _deserialize_purchase_order_row(po_row)
+            if po.get("status") != "APPROVED":
+                raise OrderConflictError(
+                    f"Purchase order {cleaned_po_id} has status '{po.get('status')}' and cannot be received."
+                )
+
+            adj_map: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+            for entry in adjustments or []:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid adjustment payload: {entry!r}")
+                adj_sku = str(entry.get("sku_id") or "").strip()
+                if not adj_sku:
+                    raise ValueError("Adjustment entry missing required sku_id.")
+                if adj_sku in adj_map:
+                    raise ValueError(f"Duplicate adjustment entry for {adj_sku}.")
+                sold_val = (
+                    _parse_strict_non_negative_int(entry["sold_since_order"], "sold_since_order", adj_sku)
+                    if "sold_since_order" in entry
+                    else None
+                )
+                recv_val = (
+                    _parse_strict_non_negative_int(entry["received_qty"], "received_qty", adj_sku)
+                    if "received_qty" in entry
+                    else None
+                )
+                adj_map[adj_sku] = (sold_val, recv_val)
+
+            received_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                """
+                UPDATE purchase_orders
+                SET status = 'RECEIVED', received_at = ?
+                WHERE po_id = ? AND status = 'APPROVED'
+                """,
+                (received_at, cleaned_po_id),
+            )
+            if cursor.rowcount != 1:
+                raise OrderConflictError(
+                    f"Purchase order {cleaned_po_id} was already processed or is no longer APPROVED."
+                )
+
+            updated_items: List[Dict[str, Any]] = []
+            skipped_skus: List[str] = []
+            for item in po.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                sku_id = str(item.get("sku_id") or "").strip()
+                if not sku_id:
+                    continue
+                units_ordered = _parse_non_negative_qty(item.get("units_ordered", 0), sku_id)
+                sold_opt, recv_opt = adj_map.get(sku_id, (None, None))
+                sold_since_order = 0 if sold_opt is None else sold_opt
+                received_qty = units_ordered if recv_opt is None else recv_opt
+
+                cursor.execute(
+                    "SELECT sku_id, product_name, current_stock FROM inventory_items WHERE sku_id = ?",
+                    (sku_id,),
+                )
+                inv_row = cursor.fetchone()
+                if inv_row is None:
+                    skipped_skus.append(sku_id)
+                    continue
+
+                before_stock = int(inv_row["current_stock"])
+                after_stock = max(0, before_stock - sold_since_order + received_qty)
+                cursor.execute(
+                    "UPDATE inventory_items SET current_stock = ?, updated_at = ? WHERE sku_id = ?",
+                    (after_stock, received_at, sku_id),
+                )
+                updated_items.append(
+                    {
+                        "sku_id": sku_id,
+                        "product_name": str(inv_row["product_name"]),
+                        "before_stock": before_stock,
+                        "sold_since_order": sold_since_order,
+                        "received_qty": received_qty,
+                        "after_stock": after_stock,
+                    }
+                )
+
+    return {
+        "po_id": cleaned_po_id,
+        "status": "RECEIVED",
+        "received_at": received_at,
+        "updated_items": updated_items,
+        "skipped_skus": skipped_skus,
+    }
 
 
 def _normalize_merchant_rule_row(row: Dict[str, Any]) -> Dict[str, Any]:
