@@ -45,7 +45,8 @@ def test_api_health_and_dashboard_html():
     html_res = client.get("/")
     assert html_res.status_code == 200
     assert "StockWise AI" in html_res.text
-    assert "/static/app.js?v=6" in html_res.text
+    assert "/static/app.js?v=7" in html_res.text
+    assert "calibration-notes-box" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text
 
 
@@ -73,6 +74,8 @@ def test_api_analyze_decision_and_guardrails():
     assert len(state["expiry_alerts"]) > 0
     assert len(state["demand_trends"]) > 0
     assert len(state["profitability_report"]) > 0
+    assert isinstance(state.get("calibration_notes"), list)
+    assert isinstance(state.get("initial_optimized_items"), list)
     assert state["final_purchase_order"]["status"] == "PENDING_APPROVAL"
 
     # 3. Prompt-injection attempt during replan

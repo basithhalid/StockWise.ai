@@ -44,12 +44,34 @@ from forecasting.analyzer import (
     analyze_profitability_and_pricing,
 )
 from forecasting.optimizer import optimize_purchasing_plan, extract_standing_rules_from_feedback
-from backend.db import (
-    compare_suppliers_for_skus,
-    save_purchase_order,
-    list_merchant_rules,
-    upsert_merchant_rule,
-)
+try:
+    from forecasting.calibration import (
+        compute_sku_calibration_factors,
+        apply_calibration_to_deficits,
+    )
+except ImportError:
+    from src.forecasting.calibration import (
+        compute_sku_calibration_factors,
+        apply_calibration_to_deficits,
+    )
+try:
+    from backend.db import (
+        compare_suppliers_for_skus,
+        save_purchase_order,
+        list_merchant_rules,
+        upsert_merchant_rule,
+        record_feedback_outcomes,
+        list_feedback_outcomes,
+    )
+except ImportError:
+    from src.backend.db import (
+        compare_suppliers_for_skus,
+        save_purchase_order,
+        list_merchant_rules,
+        upsert_merchant_rule,
+        record_feedback_outcomes,
+        list_feedback_outcomes,
+    )
 from backend.rag import SupplierRAG
 from backend.po_generator import generate_purchase_order_document
 
@@ -149,23 +171,42 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
 def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
     """
     Step 3: Deterministic SciPy Knapsack Optimization strictly within available budget.
-    Incorporates standing merchant rules, merchant replanning feedback, previous order quantities, and expiry caps.
+    Incorporates historical SKU demand calibration, standing merchant rules,
+    merchant replanning feedback, previous order quantities, and expiry caps.
     """
     rules = list_merchant_rules(enabled_only=True)
+    solver_deficits = state.deficits
+    calibration_notes: list = []
+    try:
+        sku_ids = [d["sku_id"] for d in state.deficits if d.get("sku_id")]
+        outcomes = list_feedback_outcomes(sku_ids) if sku_ids else []
+        factors = compute_sku_calibration_factors(outcomes)
+        solver_deficits, calibration_notes = apply_calibration_to_deficits(
+            state.deficits, factors
+        )
+    except Exception:
+        logger.exception("Failed to compute SKU demand calibration; falling back to raw deficits")
+        solver_deficits = state.deficits
+        calibration_notes = []
+
     plan = optimize_purchasing_plan(
         budget_lkr=state.budget_lkr,
-        deficits=state.deficits,
+        deficits=solver_deficits,
         supplier_quotes=state.supplier_quotes,
         merchant_feedback=state.rejection_reason,
         previous_allocations=state.optimized_items,
         expiry_alerts=state.expiry_alerts,
         merchant_rules=rules,
     )
-    return {
+    result: Dict[str, Any] = {
         "optimized_items": plan.get("items", []),
         "total_allocated_cost": plan.get("total_spent_lkr", 0.0),
         "applied_rules": plan.get("applied_rules", []),
+        "calibration_notes": calibration_notes,
     }
+    if state.replanning_cycles == 0 and not state.initial_optimized_items:
+        result["initial_optimized_items"] = plan.get("items", [])
+    return result
 
 
 def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
@@ -210,7 +251,7 @@ def human_approval_gate_node(state: RestockState) -> Dict[str, Any]:
 
 def export_order_node(state: RestockState) -> Dict[str, Any]:
     """
-    Step 6: Finalizes order status to APPROVED, persists to SQLite, and produces final export.
+    Step 6: Finalizes order status to APPROVED, persists to SQLite, records feedback outcomes, and produces final export.
     """
     po = dict(state.final_purchase_order or {})
     po["status"] = "APPROVED"
@@ -221,6 +262,18 @@ def export_order_node(state: RestockState) -> Dict[str, Any]:
         logger.exception("Failed to persist purchase order %s to SQLite", po.get("po_id"))
         logs.append(f"Warning: failed to persist purchase order {po.get('po_id') or ''} to SQLite: {exc}")
         return {"final_purchase_order": po, "logs": logs}
+
+    try:
+        record_feedback_outcomes(
+            po.get("po_id", ""),
+            state.initial_optimized_items or state.optimized_items,
+            po.get("items", []),
+        )
+    except Exception as exc:
+        logger.exception("Failed to record feedback outcomes for PO %s", po.get("po_id"))
+        logs.append(f"Warning: failed to record feedback outcomes for PO {po.get('po_id') or ''}: {exc}")
+        return {"final_purchase_order": po, "logs": logs}
+
     return {"final_purchase_order": po}
 
 

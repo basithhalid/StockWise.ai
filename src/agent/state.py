@@ -86,8 +86,10 @@ class RestockState(BaseModel):
 
     # 3. Optimization & Reasoning State
     optimized_items: List[Dict[str, Any]] = Field(default_factory=list)
+    initial_optimized_items: List[Dict[str, Any]] = Field(default_factory=list)
     total_allocated_cost: float = 0.0
     applied_rules: List[Dict[str, Any]] = Field(default_factory=list)
+    calibration_notes: List[Dict[str, Any]] = Field(default_factory=list)
     agent_rationale: str = ""
     replanning_cycles: int = 0
     max_replanning_cycles: int = 3

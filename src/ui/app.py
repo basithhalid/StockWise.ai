@@ -185,6 +185,16 @@ else:
             )
             st.caption(f"⚖️ **Standing Rules Applied:** {rule_chips}")
 
+        calibration_notes = state.get("calibration_notes", [])
+        if calibration_notes:
+            cal_chips = " | ".join(
+                f"{n.get('product_name') or n.get('sku_id')}: {float(n.get('multiplier', 1.0)):.2f}x "
+                f"({int(n.get('base_units', 0))} -> {int(n.get('calibrated_units', 0))} units, "
+                f"{int(n.get('samples', 0))} approvals)"
+                for n in calibration_notes
+            )
+            st.info(f"🎯 **Demand Calibration Applied:** {cal_chips}")
+
         if allocated_items:
             po_rows = [
                 {

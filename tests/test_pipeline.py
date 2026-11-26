@@ -511,3 +511,95 @@ def test_po_audit_duplicate_expiry_min_days_and_float_string_days():
     )
     assert float_str_res["status"] == "CRITICAL_FLAGS"
     assert [c["code"] for c in float_str_res["checks"]] == ["expiry_conflict"]
+
+
+def test_closed_loop_calibration_captures_initial_snapshot_and_adjusts_third_run():
+    inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+    seed_suppliers_from_json(str(ROOT_DIR / "data" / "sample_suppliers.json"))
+
+    # Run 2 approval cycles cutting White Sugar (SKU-002) via replan
+    base_sugar_units = None
+    for idx in range(2):
+        tid = f"cal_cycle_{idx}"
+        s1 = run_restock_pipeline(
+            budget_lkr=30000.0,
+            inventory_records=inv_df.to_dict(orient="records"),
+            sales_records=sales_df.to_dict(orient="records"),
+            thread_id=tid,
+            strict_offline_mode=True,
+        )
+        init_map = {it["sku_id"]: it["units_ordered"] for it in s1["initial_optimized_items"]}
+        assert "SKU-002" in init_map
+        base_sugar_units = base_sugar_units or init_map["SKU-002"]
+        reduced_target = max(4, int(round(init_map["SKU-002"] * 0.75)))
+        replanned = resume_pipeline_with_approval(
+            approved=False,
+            rejection_reason=f"set White Sugar to {reduced_target} units",
+            thread_id=tid,
+            save_as_rule=False,
+        )
+        # initial_optimized_items stays anchored to cycle 0 snapshot after replan
+        replanned_init_map = {it["sku_id"]: it["units_ordered"] for it in replanned["initial_optimized_items"]}
+        assert replanned_init_map["SKU-002"] == init_map["SKU-002"]
+        resume_pipeline_with_approval(approved=True, thread_id=tid)
+
+    # 3rd run should compute <= 0.80x calibration note on SKU-002 without any standing merchant_rules
+    s3 = run_restock_pipeline(
+        budget_lkr=30000.0,
+        inventory_records=inv_df.to_dict(orient="records"),
+        sales_records=sales_df.to_dict(orient="records"),
+        thread_id="cal_cycle_3",
+        strict_offline_mode=True,
+    )
+    cal_by_sku = {n["sku_id"]: n for n in s3["calibration_notes"]}
+    assert "SKU-002" in cal_by_sku
+    assert cal_by_sku["SKU-002"]["multiplier"] < 1.0
+    assert cal_by_sku["SKU-002"]["calibrated_units"] < cal_by_sku["SKU-002"]["base_units"]
+    # Raw state.deficits must remain unmutated
+    deficits_by_sku = {d["sku_id"]: d for d in s3["deficits"]}
+    assert deficits_by_sku["SKU-002"]["units_needed"] == cal_by_sku["SKU-002"]["base_units"]
+
+
+def test_calibration_and_outcome_errors_fall_back_safely(monkeypatch, caplog):
+    import logging
+    from src.agent import graph as agent_graph
+    from src.agent.state import RestockState
+
+    # 1. optimize_budget_node falls back to raw deficits when list_feedback_outcomes fails
+    def _boom_list(*args, **kwargs):
+        raise RuntimeError("outcomes query failed")
+
+    monkeypatch.setattr(agent_graph, "list_feedback_outcomes", _boom_list)
+    monkeypatch.setattr(agent_graph, "list_merchant_rules", lambda enabled_only=True: [])
+    state = RestockState(
+        budget_lkr=30000.0,
+        deficits=[{"sku_id": "SKU-002", "product_name": "White Sugar", "units_needed": 12, "urgency": "HIGH", "unit_cost_lkr": 250.0}],
+        supplier_quotes=[{"sku_id": "SKU-002", "supplier_id": "SUP-01", "supplier_name": "Kumara", "unit_price_lkr": 255.0, "moq": 1, "lead_time_days": 2, "in_stock": 1}],
+    )
+    with caplog.at_level(logging.ERROR):
+        opt_res = agent_graph.optimize_budget_node(state)
+    assert opt_res["calibration_notes"] == []
+    assert len(opt_res["initial_optimized_items"]) == 1
+    assert any("calibration" in rec.message.lower() or "outcomes" in rec.message.lower() for rec in caplog.records)
+
+    # 2. export_order_node still returns APPROVED when record_feedback_outcomes fails
+    def _boom_record(*args, **kwargs):
+        raise RuntimeError("outcome insert failed")
+
+    monkeypatch.setattr(agent_graph, "save_purchase_order", lambda po: None)
+    monkeypatch.setattr(agent_graph, "record_feedback_outcomes", _boom_record)
+    exp_state = RestockState(
+        budget_lkr=30000.0,
+        initial_optimized_items=[{"sku_id": "SKU-002", "units_ordered": 12}],
+        final_purchase_order={
+            "po_id": "PO-CAL-FAIL-001",
+            "status": "PENDING_APPROVAL",
+            "items": [{"sku_id": "SKU-002", "units_ordered": 9}],
+        },
+    )
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        exp_res = agent_graph.export_order_node(exp_state)
+    assert exp_res["final_purchase_order"]["status"] == "APPROVED"
+    assert any("PO-CAL-FAIL-001" in rec.message for rec in caplog.records)

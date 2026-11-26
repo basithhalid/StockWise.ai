@@ -337,6 +337,37 @@ function renderAppliedRulesBox(appliedRules) {
     </div>`;
 }
 
+function renderCalibrationNotesBox(calibrationNotes) {
+  const box = document.getElementById("calibration-notes-box");
+  if (!box) return;
+  const notes = calibrationNotes || [];
+  if (notes.length === 0) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="flex items-center justify-between">
+      <span class="text-xs font-bold uppercase tracking-wide text-sky-900">Demand Calibration Applied (${Number(notes.length)})</span>
+    </div>
+    <div class="flex flex-wrap gap-1.5">
+      ${notes
+        .map((n) => {
+          const mult = Number(n.multiplier ?? 1).toFixed(2);
+          const samples = Number(n.samples ?? 0);
+          const baseUnits = Number(n.base_units ?? 0);
+          const calUnits = Number(n.calibrated_units ?? 0);
+          const productName = escapedUserText(n.product_name || n.sku_id);
+          const skuId = escapedUserText(n.sku_id);
+          const direction = escapedUserText(n.direction);
+          const message = escapedUserText(n.message);
+          return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-sky-200 text-[11px] text-sky-900" title="${message}"><strong class="font-bold">${productName}</strong> (${skuId}) ${mult}x [${direction}] · ${baseUnits} &rarr; ${calUnits} units (${samples} approvals)</span>`;
+        })
+        .join("")}
+    </div>`;
+}
+
 function renderDashboard(state) {
   const deficits = state.deficits || [];
   const overstock = state.overstock_items || [];
@@ -350,9 +381,11 @@ function renderDashboard(state) {
   const isApproved = state.is_approved || po.status === "APPROVED";
   const auditReport = state.audit_report || po.audit_report || null;
   const appliedRules = state.applied_rules || [];
+  const calibrationNotes = state.calibration_notes || [];
 
   updateOrderStatusHeader(isApproved);
   renderAppliedRulesBox(appliedRules);
+  renderCalibrationNotesBox(calibrationNotes);
   renderAuditBanner(auditReport);
 
   // 1. Update 4 Summary Cards
