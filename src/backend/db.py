@@ -160,6 +160,14 @@ def init_db(db_path: Optional[str] = None):
                        ON order_feedback_outcomes(sku_id, created_at DESC, id DESC);
                        """)
 
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS app_metadata
+                       (
+                           key TEXT PRIMARY KEY,
+                           value TEXT NOT NULL
+                       );
+                       """)
+
         conn.commit()
 
 
@@ -307,8 +315,47 @@ def _parse_strict_non_negative_int(value: Any, field_name: str, sku_id: str) -> 
     return result
 
 
-def sync_inventory_from_records(records: List[Dict[str, Any]], db_path: Optional[str] = None) -> int:
+def get_inventory_source(db_path: Optional[str] = None) -> Optional[str]:
+    """Returns the active inventory source ('sample' or 'custom'), or None if unset."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        row = conn.execute(
+            "SELECT value FROM app_metadata WHERE key = 'inventory_source'"
+        ).fetchone()
+        return str(row[0]) if row else None
+
+
+def set_inventory_source(source: str, db_path: Optional[str] = None) -> None:
+    """Persists the active inventory source ('sample' or 'custom') in app_metadata."""
+    cleaned = str(source or "").strip().lower()
+    if cleaned not in {"sample", "custom"}:
+        raise ValueError(f"Invalid inventory source: {source!r}")
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO app_metadata (key, value)
+                VALUES ('inventory_source', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (cleaned,),
+            )
+
+
+def sync_inventory_from_records(
+    records: List[Dict[str, Any]],
+    db_path: Optional[str] = None,
+    source: Optional[str] = None,
+) -> int:
     """Replaces all inventory_items rows atomically from sanitized inventory record dicts."""
+    normalized_source: Optional[str] = None
+    if source is not None:
+        normalized_source = str(source).strip().lower()
+        if normalized_source not in {"sample", "custom"}:
+            raise ValueError(f"Invalid inventory source: {source!r}")
     now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sanitized_rows: List[Tuple[Any, ...]] = []
     for rec in records:
@@ -358,6 +405,15 @@ def sync_inventory_from_records(records: List[Dict[str, Any]], db_path: Optional
                     """,
                     sanitized_rows,
                 )
+            if normalized_source is not None:
+                cursor.execute(
+                    """
+                    INSERT INTO app_metadata (key, value)
+                    VALUES ('inventory_source', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (normalized_source,),
+                )
     return len(sanitized_rows)
 
 
@@ -372,7 +428,7 @@ def ensure_inventory_seeded(csv_path: str, db_path: Optional[str] = None) -> Non
         from src.agent.guardrails import sanitize_csv_dataframe
 
         inv_df = sanitize_csv_dataframe(pd.read_csv(csv_path))
-        sync_inventory_from_records(inv_df.to_dict(orient="records"), db_path=resolved_path)
+        sync_inventory_from_records(inv_df.to_dict(orient="records"), db_path=resolved_path, source="sample")
 
 
 def list_inventory_items(db_path: Optional[str] = None) -> List[Dict[str, Any]]:

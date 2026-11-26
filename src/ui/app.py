@@ -24,6 +24,7 @@ from src.backend.db import (
     ensure_suppliers_seeded,
     ensure_inventory_seeded,
     sync_inventory_from_records,
+    get_inventory_source,
     list_inventory_items,
     list_purchase_orders,
     receive_purchase_order,
@@ -57,6 +58,12 @@ if "po_approved" not in st.session_state:
     st.session_state.po_approved = False
 if "pending_receipt" not in st.session_state:
     st.session_state.pending_receipt = None
+if "synced_inv_signature" not in st.session_state:
+    st.session_state.synced_inv_signature = None
+if "cached_sales_records" not in st.session_state:
+    st.session_state.cached_sales_records = None
+if "active_run_config" not in st.session_state:
+    st.session_state.active_run_config = None
 if "chat_messages" not in st.session_state:
     st.session_state.chat_messages = [
         {
@@ -99,31 +106,64 @@ with st.sidebar:
         st.session_state.pending_receipt = None
         with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
-                ensure_suppliers_seeded("data/sample_suppliers.json")
+                ensure_suppliers_seeded(str(ROOT_DIR / "data" / "sample_suppliers.json"))
 
-                if uploaded_inv is not None:
-                    inv_df = sanitize_csv_dataframe(pd.read_csv(uploaded_inv))
-                    inv_records = inv_df.to_dict(orient="records")
-                    sync_inventory_from_records(inv_records)
-                elif use_sample_data:
-                    ensure_inventory_seeded("data/sample_inventory.csv")
-                    inv_records = list_inventory_items()
+                if not use_sample_data:
+                    if uploaded_inv is not None:
+                        file_sig = (
+                            getattr(uploaded_inv, "name", None),
+                            getattr(uploaded_inv, "size", None),
+                            getattr(uploaded_inv, "file_id", None),
+                        )
+                        existing_inv = list_inventory_items()
+                        if (
+                            st.session_state.get("synced_inv_signature") != file_sig
+                            or get_inventory_source() != "custom"
+                            or not existing_inv
+                        ):
+                            inv_df = sanitize_csv_dataframe(pd.read_csv(uploaded_inv))
+                            inv_records = inv_df.to_dict(orient="records")
+                            sync_inventory_from_records(inv_records, source="custom")
+                            st.session_state.synced_inv_signature = file_sig
+                        else:
+                            inv_records = existing_inv
+                    else:
+                        existing_inv = list_inventory_items()
+                        if get_inventory_source() == "custom" and existing_inv:
+                            inv_records = existing_inv
+                        else:
+                            st.error("Please upload your Current Stock CSV.")
+                            st.stop()
                 else:
-                    st.error("Please upload your Current Stock CSV.")
-                    st.stop()
+                    st.session_state.synced_inv_signature = None
+                    sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
+                    if get_inventory_source() == "custom" and sample_inv_path.exists():
+                        sample_inv_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
+                        sync_inventory_from_records(sample_inv_df.to_dict(orient="records"), source="sample")
+                    else:
+                        ensure_inventory_seeded(str(sample_inv_path))
+                    inv_records = list_inventory_items()
 
                 if uploaded_sales is not None:
                     sales_df = sanitize_csv_dataframe(pd.read_csv(uploaded_sales))
                 elif use_sample_data:
-                    sales_df = pd.read_csv("data/sample_sales.csv")
+                    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
                 else:
                     st.error("Please upload your Past Sales CSV.")
                     st.stop()
 
+                sales_records = sales_df.to_dict(orient="records")
+                st.session_state.cached_sales_records = sales_records
+                st.session_state.active_run_config = {
+                    "budget_lkr": float(budget_lkr),
+                    "planning_horizon_days": int(horizon_days),
+                    "strict_offline_mode": bool(strict_offline_mode),
+                }
+
                 state_output = run_restock_pipeline(
                     budget_lkr=budget_lkr,
                     inventory_records=inv_records,
-                    sales_records=sales_df.to_dict(orient="records"),
+                    sales_records=sales_records,
                     thread_id="streamlit_user_session",
                     planning_horizon_days=horizon_days,
                     strict_offline_mode=strict_offline_mode,
@@ -448,8 +488,29 @@ else:
                     try:
                         receipt = receive_purchase_order(rcpt_po_id, adjustments=rcpt_adjustments)
                         st.session_state.pending_receipt = None
-                        if st.session_state.pipeline_state is not None:
-                            st.session_state.pipeline_state["inventory_records"] = list_inventory_items()
+                        live_inv = list_inventory_items()
+                        cached_sales = st.session_state.get("cached_sales_records") or (
+                            st.session_state.pipeline_state.get("sales_records")
+                            if isinstance(st.session_state.pipeline_state, dict)
+                            else None
+                        )
+                        run_cfg = st.session_state.get("active_run_config") or {
+                            "budget_lkr": float(budget_lkr),
+                            "planning_horizon_days": int(horizon_days),
+                            "strict_offline_mode": bool(strict_offline_mode),
+                        }
+                        if cached_sales:
+                            st.session_state.pipeline_state = run_restock_pipeline(
+                                budget_lkr=run_cfg["budget_lkr"],
+                                inventory_records=live_inv,
+                                sales_records=cached_sales,
+                                thread_id="streamlit_user_session",
+                                planning_horizon_days=run_cfg["planning_horizon_days"],
+                                strict_offline_mode=run_cfg["strict_offline_mode"],
+                            )
+                            st.session_state.po_approved = False
+                        elif st.session_state.pipeline_state is not None:
+                            st.session_state.pipeline_state["inventory_records"] = live_inv
                         st.session_state.chat_messages.append({
                             "role": "assistant",
                             "content": f"✅ Confirmed receipt of **{receipt['po_id']}** at {receipt['received_at']}. Live inventory updated.",

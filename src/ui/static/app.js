@@ -11,6 +11,8 @@ let whatsappSupplierMessages = [];
 let pendingSupplierUpdates = [];
 let receiptCardCounter = 0;
 const pendingReceiptsByCardId = new Map();
+let customInventoryNeedsSync = false;
+let hasSyncedCustomInventory = false;
 
 function isStrictOfflineMode() {
   const el = document.getElementById("input-strict-offline");
@@ -86,6 +88,22 @@ function refreshIcons() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const invInput = document.getElementById("file-inventory");
+  if (invInput) {
+    invInput.addEventListener("change", () => {
+      customInventoryNeedsSync = Boolean(invInput.files && invInput.files.length > 0);
+    });
+  }
+  const sampleToggle = document.getElementById("input-sample");
+  if (sampleToggle) {
+    sampleToggle.addEventListener("change", () => {
+      if (sampleToggle.checked) {
+        hasSyncedCustomInventory = false;
+      } else if (invInput) {
+        customInventoryNeedsSync = Boolean(invInput.files && invInput.files.length > 0);
+      }
+    });
+  }
   refreshIcons();
   updatePrivacyPill();
   runAnalysis();
@@ -169,10 +187,14 @@ async function runAnalysis() {
     formData.append("strict_offline_mode", strictOffline);
     formData.append("thread_id", currentThreadId);
 
+    let uploadedCustomInventoryThisRun = false;
     if (!useSample) {
       const invFile = document.getElementById("file-inventory").files[0];
       const salesFile = document.getElementById("file-sales").files[0];
-      if (invFile) formData.append("inventory_csv", invFile);
+      if (invFile && (customInventoryNeedsSync || !hasSyncedCustomInventory)) {
+        formData.append("inventory_csv", invFile);
+        uploadedCustomInventoryThisRun = true;
+      }
       if (salesFile) formData.append("sales_csv", salesFile);
     }
 
@@ -188,6 +210,13 @@ async function runAnalysis() {
         data.error_message || data.detail || "Please enter a budget between LKR 1,000 and LKR 1,000,000."
       );
       return;
+    }
+
+    if (uploadedCustomInventoryThisRun) {
+      customInventoryNeedsSync = false;
+      hasSyncedCustomInventory = true;
+    } else if (useSample) {
+      hasSyncedCustomInventory = false;
     }
 
     currentState = data.state;
@@ -753,8 +782,8 @@ async function confirmOrderReceipt(cardId) {
     const item = items[idx];
     const soldEl = cardEl.querySelector(`input[data-receipt-input="sold"][data-item-idx="${idx}"]`);
     const recvEl = cardEl.querySelector(`input[data-receipt-input="received"][data-item-idx="${idx}"]`);
-    const soldNum = Number((soldEl && soldEl.value) !== "" ? soldEl.value : "0");
-    const recvNum = Number((recvEl && recvEl.value) !== "" ? recvEl.value : "0");
+    const soldNum = Number((soldEl && soldEl.value !== "") ? soldEl.value : "0");
+    const recvNum = Number((recvEl && recvEl.value !== "") ? recvEl.value : "0");
     if (!Number.isInteger(soldNum) || soldNum < 0 || !Number.isInteger(recvNum) || recvNum < 0) {
       showCardStatus("Sold Since Order and Received Qty must be non-negative whole numbers.", true);
       return;

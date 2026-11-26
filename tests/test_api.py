@@ -610,6 +610,14 @@ def test_api_chat_receipt_preview_confirm_and_live_inventory_refresh():
     ).status_code == 422
     assert client.post(
         f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": target_sku, "sold_since_order": "5", "received_qty": 5}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": target_sku, "sold_since_order": 0, "received_qty": 5.0}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
         json={"items": [{"sku_id": target_sku, "sold_since_order": -1, "received_qty": 5}]},
     ).status_code == 422
     assert client.post(
@@ -679,6 +687,169 @@ def test_api_chat_receipt_preview_confirm_and_live_inventory_refresh():
         prev_needed = initial_deficits[target_sku]["units_needed"]
         new_needed = an2_deficits[target_sku]["units_needed"] if target_sku in an2_deficits else 0
         assert new_needed < prev_needed
+
+
+def test_api_chat_cold_bootstrap_and_receipt_confirm():
+    from src.backend.db import save_purchase_order, list_inventory_items
+
+    assert list_inventory_items() == []
+    save_purchase_order(
+        {
+            "po_id": "PO-COLD-001",
+            "created_at": "2026-11-27 10:00:00",
+            "budget_limit_lkr": 30000.0,
+            "total_spent_lkr": 5200.0,
+            "status": "APPROVED",
+            "rationale": "Cold bootstrap PO",
+            "items": [
+                {"sku_id": "SKU-001", "product_name": "Anchor Milk", "units_ordered": 5},
+            ],
+        }
+    )
+
+    # No prior /api/analyze call on this thread or session; /api/chat cold-bootstraps inventory_items
+    chat_res = client.post(
+        "/api/chat",
+        json={
+            "thread_id": "cold_boot_thread",
+            "message": "Order PO-COLD-001 received",
+            "strict_offline_mode": True,
+        },
+    )
+    assert chat_res.status_code == 200
+    pending = chat_res.json().get("pending_receipt")
+    assert pending is not None
+    assert pending["po_id"] == "PO-COLD-001"
+    before_stock = pending["items"][0]["current_stock"]
+    assert before_stock == 2
+
+    recv_res = client.post(
+        "/api/orders/PO-COLD-001/receive",
+        json={"items": [{"sku_id": "SKU-001", "sold_since_order": 0, "received_qty": 5}]},
+    )
+    assert recv_res.status_code == 200
+    assert recv_res.json()["status"] == "RECEIVED"
+    after_stock = next(it["current_stock"] for it in recv_res.json()["inventory_records"] if it["sku_id"] == "SKU-001")
+    assert after_stock == before_stock + 5
+
+
+def test_api_custom_csv_receipt_preserves_stock_and_sample_switch_reseeds():
+    sales_csv = (
+        "date,sku_id,units_sold,revenue_lkr\n"
+        "2026-11-20,SKU-001,10,12000.0\n"
+        "2026-11-21,SKU-001,10,12000.0\n"
+    ).encode("utf-8")
+    inv_csv = (
+        "sku_id,product_name,category,current_stock,min_safety_stock,unit_cost_lkr,selling_price_lkr,expiry_date\n"
+        "SKU-001,Anchor Milk Powder 400g,Dairy,3,20,1040.0,1200.0,2027-01-01\n"
+    ).encode("utf-8")
+
+    # 1. Missing inventory CSV when no custom inventory is active must return 400
+    no_inv_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "custom_missing_inv",
+        },
+        files={"sales_csv": ("sales.csv", sales_csv, "text/csv")},
+    )
+    assert no_inv_res.status_code == 400
+
+    # 2. Upload custom CSV -> approve PO -> chat preview -> confirm receipt
+    an_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "custom_csv_flow",
+        },
+        files={
+            "inventory_csv": ("inv.csv", inv_csv, "text/csv"),
+            "sales_csv": ("sales.csv", sales_csv, "text/csv"),
+        },
+    )
+    assert an_res.status_code == 200
+    assert len(an_res.json()["state"]["inventory_records"]) == 1
+    assert an_res.json()["state"]["inventory_records"][0]["current_stock"] == 3
+
+    dec_res = client.post(
+        "/api/decision",
+        json={"thread_id": "custom_csv_flow", "approved": True},
+    )
+    assert dec_res.status_code == 200
+    po_id = dec_res.json()["state"]["final_purchase_order"]["po_id"]
+
+    chat_res = client.post(
+        "/api/chat",
+        json={
+            "thread_id": "custom_csv_flow",
+            "message": f"Order {po_id} arrived",
+            "strict_offline_mode": True,
+        },
+    )
+    assert chat_res.status_code == 200
+    assert chat_res.json()["pending_receipt"]["po_id"] == po_id
+
+    recv_res = client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": "SKU-001", "sold_since_order": 0, "received_qty": 12}]},
+    )
+    assert recv_res.status_code == 200
+    assert recv_res.json()["inventory_records"][0]["current_stock"] == 15
+
+    # 3. Re-analyzing with use_sample_data=False and no inventory_csv re-upload preserves received stock
+    an2_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "custom_csv_refresh",
+        },
+        files={"sales_csv": ("sales.csv", sales_csv, "text/csv")},
+    )
+    assert an2_res.status_code == 200
+    an2_inv = an2_res.json()["state"]["inventory_records"]
+    assert len(an2_inv) == 1
+    assert an2_inv[0]["sku_id"] == "SKU-001"
+    assert an2_inv[0]["current_stock"] == 15
+
+    # 4. Switching back to use_sample_data=True re-seeds sample_inventory.csv cleanly
+    sample_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "back_to_sample",
+        },
+    )
+    assert sample_res.status_code == 200
+    sample_inv = {it["sku_id"]: it for it in sample_res.json()["state"]["inventory_records"]}
+    assert len(sample_inv) == 12
+    assert sample_inv["SKU-001"]["current_stock"] == 2
+
+    # 5. After switching back to sample, use_sample_data=False without inventory_csv returns 400 again
+    no_inv_after_sample = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "custom_missing_after_sample",
+        },
+        files={"sales_csv": ("sales.csv", sales_csv, "text/csv")},
+    )
+    assert no_inv_after_sample.status_code == 400
+
 
 
 

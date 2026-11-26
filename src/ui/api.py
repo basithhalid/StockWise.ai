@@ -34,6 +34,7 @@ from src.backend.db import (
     ensure_suppliers_seeded,
     ensure_inventory_seeded,
     sync_inventory_from_records,
+    get_inventory_source,
     list_inventory_items,
     list_purchase_orders,
     receive_purchase_order,
@@ -156,9 +157,9 @@ class ReceiptItemAdjustment(BaseModel):
 
     @field_validator("sold_since_order", "received_qty", mode="before")
     @classmethod
-    def reject_bool_quantities(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("Quantity must be an integer, not a boolean.")
+    def reject_non_int_quantities(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Quantity must be an integer, not a boolean, float, or string.")
         return value
 
 
@@ -229,14 +230,23 @@ async def analyze_restock(
             try:
                 inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
                 inv_records = inv_df.to_dict(orient="records")
-                sync_inventory_from_records(inv_records)
+                sync_inventory_from_records(inv_records, source="custom")
             except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
         elif use_sample_data:
-            ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"))
+            sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
+            if get_inventory_source() == "custom" and sample_inv_path.exists():
+                sample_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
+                sync_inventory_from_records(sample_df.to_dict(orient="records"), source="sample")
+            else:
+                ensure_inventory_seeded(str(sample_inv_path))
             inv_records = list_inventory_items()
         else:
-            raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
+            existing_inv = list_inventory_items()
+            if get_inventory_source() == "custom" and existing_inv:
+                inv_records = existing_inv
+            else:
+                raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
 
         if sales_csv is not None and sales_csv.filename:
             sales_bytes = await sales_csv.read()
