@@ -30,7 +30,8 @@ def run_restock_pipeline(
     inventory_records: list,
     sales_records: list,
     thread_id: str = "default_session",
-    planning_horizon_days: int = 7
+    planning_horizon_days: int = 7,
+    strict_offline_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Starts the workflow and runs until the Human-in-the-Loop approval gate.
@@ -40,6 +41,7 @@ def run_restock_pipeline(
     initial_state = RestockState(
         budget_lkr=budget_lkr,
         planning_horizon_days=planning_horizon_days,
+        strict_offline_mode=strict_offline_mode,
         inventory_records=inventory_records,
         sales_records=sales_records
     )

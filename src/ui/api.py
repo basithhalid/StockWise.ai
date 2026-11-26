@@ -9,7 +9,7 @@ import io
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict, Any
 import pandas as pd
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -27,9 +27,11 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
         sys.path.insert(0, p)
 
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, _SHARED_PIPELINE
-from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input
+from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input, sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import init_db, seed_suppliers_from_json
+from src.backend.db import init_db, seed_suppliers_from_json, list_purchase_orders
+from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
+from src.backend.po_generator import generate_expiry_promo_whatsapp
 from src.backend.rag import SupplierRAG
 
 app = FastAPI(
@@ -64,6 +66,15 @@ class ChatRequest(BaseModel):
     thread_id: str = "web_dashboard_session"
     message: str
     history: Optional[list] = None
+    strict_offline_mode: bool = False
+
+
+class SupplierParseRequest(BaseModel):
+    raw_text: str
+
+
+class SupplierApplyRequest(BaseModel):
+    updates: List[Dict[str, Any]]
 
 
 @app.get("/", include_in_schema=False)
@@ -101,6 +112,7 @@ async def analyze_restock(
     budget_lkr: float = Form(30000.0),
     planning_horizon_days: int = Form(7),
     use_sample_data: bool = Form(True),
+    strict_offline_mode: bool = Form(False),
     thread_id: str = Form("web_dashboard_session"),
     inventory_csv: Optional[UploadFile] = File(None),
     sales_csv: Optional[UploadFile] = File(None),
@@ -125,7 +137,7 @@ async def analyze_restock(
     try:
         if inventory_csv is not None and inventory_csv.filename:
             inv_bytes = await inventory_csv.read()
-            inv_df = pd.read_csv(io.BytesIO(inv_bytes))
+            inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
         elif use_sample_data:
             inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
         else:
@@ -133,7 +145,7 @@ async def analyze_restock(
 
         if sales_csv is not None and sales_csv.filename:
             sales_bytes = await sales_csv.read()
-            sales_df = pd.read_csv(io.BytesIO(sales_bytes))
+            sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
         elif use_sample_data:
             sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
         else:
@@ -144,15 +156,19 @@ async def analyze_restock(
             inventory_records=inv_df.to_dict(orient="records"),
             sales_records=sales_df.to_dict(orient="records"),
             thread_id=thread_id,
-            planning_horizon_days=planning_horizon_days
+            planning_horizon_days=planning_horizon_days,
+            strict_offline_mode=strict_offline_mode,
         )
         _LAST_ANALYZED_STATE[thread_id] = state_output
         _LAST_ANALYZED_STATE["latest"] = state_output
+
+        expiry_promo = generate_expiry_promo_whatsapp(state_output.get("expiry_alerts", []))
 
         return {
             "guardrail_triggered": False,
             "thread_id": thread_id,
             "current_node": "human_approval_gate",
+            "expiry_promo_whatsapp": expiry_promo,
             "state": state_output
         }
 
@@ -229,7 +245,8 @@ def chat_copilot_endpoint(req: ChatRequest):
             inventory_records=inv_df.to_dict(orient="records"),
             sales_records=sales_df.to_dict(orient="records"),
             thread_id=req.thread_id,
-            planning_horizon_days=7
+            planning_horizon_days=7,
+            strict_offline_mode=req.strict_offline_mode,
         )
         _LAST_ANALYZED_STATE[req.thread_id] = state_values
         _LAST_ANALYZED_STATE["latest"] = state_values
@@ -237,7 +254,45 @@ def chat_copilot_endpoint(req: ChatRequest):
     result = chat_with_stockwise_agent(
         message=req.message,
         state=state_values,
-        history=req.history
+        history=req.history,
+        strict_offline_mode=req.strict_offline_mode,
     )
     return result
+
+
+@app.get("/api/orders")
+def get_order_history():
+    """Returns persisted Purchase Order history from SQLite."""
+    return {"orders": list_purchase_orders()}
+
+
+@app.post("/api/suppliers/parse")
+def parse_supplier_whatsapp(req: SupplierParseRequest):
+    """Parses a WhatsApp supplier price/stock message into previewable HITL updates."""
+    _ensure_seeded()
+    latest_state = _LAST_ANALYZED_STATE.get("latest") or {}
+    inv_records = latest_state.get("inventory_records")
+    if not inv_records:
+        inv_records = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv").to_dict(orient="records")
+
+    result = parse_whatsapp_supplier_update(req.raw_text, inv_records)
+    if result.get("guardrail_blocked"):
+        return JSONResponse(status_code=400, content=result)
+    return result
+
+
+@app.post("/api/suppliers/apply")
+def apply_supplier_whatsapp_updates(req: SupplierApplyRequest):
+    """Applies confirmed WhatsApp supplier price and stock availability updates to SQLite."""
+    _ensure_seeded()
+    count = apply_supplier_updates(req.updates)
+    return {"applied_count": count, "status": "updated"}
+
+
+@app.get("/api/expiry-promo")
+def get_expiry_promo():
+    """Returns a customer-ready WhatsApp clearance promo message for expiring items."""
+    latest_state = _LAST_ANALYZED_STATE.get("latest") or {}
+    alerts = latest_state.get("expiry_alerts", [])
+    return {"promo_message": generate_expiry_promo_whatsapp(alerts)}
 

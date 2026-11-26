@@ -18,8 +18,10 @@ import pandas as pd
 import json
 
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
+from src.agent.guardrails import sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import init_db, seed_suppliers_from_json
+from src.backend.db import init_db, seed_suppliers_from_json, list_purchase_orders
+from src.backend.po_generator import generate_expiry_promo_whatsapp
 
 st.set_page_config(
     page_title="StockWise AI | Smart Shop Assistant",
@@ -62,6 +64,7 @@ with st.sidebar:
     st.subheader("2. Shop Records")
 
     use_sample_data = st.checkbox("Use sample grocery shop data", value=True)
+    strict_offline_mode = st.checkbox("Strict Offline Private Mode (No Cloud AI)", value=False)
     uploaded_inv = None
     uploaded_sales = None
     if not use_sample_data:
@@ -73,7 +76,7 @@ with st.sidebar:
         with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
                 if uploaded_inv is not None:
-                    inv_df = pd.read_csv(uploaded_inv)
+                    inv_df = sanitize_csv_dataframe(pd.read_csv(uploaded_inv))
                 elif use_sample_data:
                     inv_df = pd.read_csv("data/sample_inventory.csv")
                 else:
@@ -81,7 +84,7 @@ with st.sidebar:
                     st.stop()
 
                 if uploaded_sales is not None:
-                    sales_df = pd.read_csv(uploaded_sales)
+                    sales_df = sanitize_csv_dataframe(pd.read_csv(uploaded_sales))
                 elif use_sample_data:
                     sales_df = pd.read_csv("data/sample_sales.csv")
                 else:
@@ -96,7 +99,8 @@ with st.sidebar:
                     inventory_records=inv_df.to_dict(orient="records"),
                     sales_records=sales_df.to_dict(orient="records"),
                     thread_id="streamlit_user_session",
-                    planning_horizon_days=horizon_days
+                    planning_horizon_days=horizon_days,
+                    strict_offline_mode=strict_offline_mode,
                 )
                 st.session_state.pipeline_state = state_output
                 st.success("Your shopping plan is ready!")
@@ -197,10 +201,38 @@ else:
                     file_name=f"{po_draft.get('po_id', 'Order')}.md",
                     mime="text/markdown"
                 )
+                wa_msgs = po_draft.get("whatsapp_supplier_messages", [])
+                if wa_msgs:
+                    with st.expander("📱 WhatsApp Supplier Orders (Ready to Copy)"):
+                        for wm in wa_msgs:
+                            st.markdown(f"**{wm['supplier_name']}**")
+                            st.code(wm["message"], language=None)
+
+        with st.expander("📜 Past Approved Orders"):
+            past_orders = list_purchase_orders()
+            if past_orders:
+                hist_df = pd.DataFrame([
+                    {
+                        "Order ID": o["po_id"],
+                        "Date": o["created_at"],
+                        "Budget (LKR)": o["budget_lkr"],
+                        "Total Spent (LKR)": o["total_spent_lkr"],
+                        "Status": o["status"],
+                        "Items": len(o.get("items", [])),
+                    }
+                    for o in past_orders
+                ])
+                st.dataframe(hist_df, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No past approved orders recorded yet.")
 
     # ---------------- TAB 2: AI CHATBOT ----------------
     with tab2:
         st.subheader("💬 Ask Your StockWise AI Assistant")
+        if strict_offline_mode:
+            st.info("🔒 **Strict Offline Mode:** All answers are generated locally on your device (0 bytes sent to cloud AI).")
+        else:
+            st.info("🛡️ **Privacy Shield Active:** Real shop names and cash figures are masked before contacting the cloud AI.")
 
         q1, q2, q3 = st.columns(3)
         quick_prompt = None
@@ -227,12 +259,16 @@ else:
             res = chat_with_stockwise_agent(
                 message=user_query,
                 state=state,
-                history=st.session_state.chat_messages
+                history=st.session_state.chat_messages,
+                strict_offline_mode=strict_offline_mode,
             )
             reply_text = res.get("reply", "")
             st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
                 st.markdown(reply_text)
+                if res.get("masked_prompt_preview"):
+                    with st.expander("View Masked Data Sent to AI"):
+                        st.code(res["masked_prompt_preview"], language=None)
 
     # ---------------- TAB 3: STOCK & DEMAND ----------------
     with tab3:
@@ -274,6 +310,10 @@ else:
     with tab4:
         st.subheader("Products Nearing Expiry & Suggested Discounts")
         if expiry_alerts:
+            promo_text = generate_expiry_promo_whatsapp(expiry_alerts)
+            if promo_text:
+                with st.expander("📱 Customer WhatsApp Clearance Promo (Ready to Copy)"):
+                    st.code(promo_text, language=None)
             for alert in expiry_alerts:
                 st.warning(f"**{alert['product_name']}**: {alert['agent_recommendation']}  \n💡 **Promotion Idea:** {alert['promotional_bundle']}")
 

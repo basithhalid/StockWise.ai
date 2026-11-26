@@ -6,6 +6,69 @@
 let currentState = null;
 let currentThreadId = "web_dashboard_session";
 let chatHistory = [];
+let currentExpiryPromo = "";
+let whatsappSupplierMessages = [];
+let pendingSupplierUpdates = [];
+
+function isStrictOfflineMode() {
+  const el = document.getElementById("input-strict-offline");
+  return Boolean(el && el.checked);
+}
+
+function updatePrivacyPill(privacyMode) {
+  const pill = document.getElementById("chat-privacy-pill");
+  if (!pill) return;
+  const offline = privacyMode ? privacyMode === "STRICT_OFFLINE" : isStrictOfflineMode();
+  if (offline) {
+    pill.innerText = "Strict Offline Mode";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800";
+  } else {
+    pill.innerText = "Privacy Shield Active";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800";
+  }
+}
+
+function toggleMaskedPreview() {
+  const panel = document.getElementById("masked-preview-panel");
+  if (panel) panel.classList.toggle("hidden");
+}
+
+function copyTextWithFeedback(text, btnEl, defaultHtml) {
+  if (!text) return;
+  const origHtml = (btnEl && btnEl.dataset.origHtml) || defaultHtml;
+  if (btnEl && !btnEl.dataset.origHtml) {
+    btnEl.dataset.origHtml = origHtml;
+  }
+  const done = () => {
+    if (!btnEl) return;
+    btnEl.innerText = "Copied!";
+    setTimeout(() => {
+      btnEl.innerHTML = origHtml;
+      refreshIcons();
+    }, 1800);
+  };
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {
+      fallbackCopyText(text);
+      done();
+    });
+  } else {
+    fallbackCopyText(text);
+    done();
+  }
+}
+
+function fallbackCopyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (e) {}
+  document.body.removeChild(ta);
+}
 
 function refreshIcons() {
   if (typeof window.lucide !== "undefined" && window.lucide && typeof window.lucide.createIcons === "function") {
@@ -17,7 +80,9 @@ function refreshIcons() {
 
 document.addEventListener("DOMContentLoaded", () => {
   refreshIcons();
+  updatePrivacyPill();
   runAnalysis();
+  loadOrderHistory();
 });
 
 function setBudget(val) {
@@ -87,11 +152,13 @@ async function runAnalysis() {
     const budget = parseFloat(document.getElementById("input-budget").value || "30000");
     const horizon = parseInt(document.getElementById("input-horizon").value || "7", 10);
     const useSample = document.getElementById("input-sample").checked;
+    const strictOffline = isStrictOfflineMode();
 
     const formData = new FormData();
     formData.append("budget_lkr", budget);
     formData.append("planning_horizon_days", horizon);
     formData.append("use_sample_data", useSample);
+    formData.append("strict_offline_mode", strictOffline);
     formData.append("thread_id", currentThreadId);
 
     if (!useSample) {
@@ -116,7 +183,10 @@ async function runAnalysis() {
     }
 
     currentState = data.state;
+    currentExpiryPromo = data.expiry_promo_whatsapp || "";
+    updatePrivacyPill();
     renderDashboard(currentState);
+    loadOrderHistory();
   } catch (err) {
     showGuardrailBanner("Something went wrong", err.message);
   } finally {
@@ -161,6 +231,9 @@ async function submitDecision(approved) {
 
     currentState = data.state;
     renderDashboard(currentState);
+    if (approved) {
+      loadOrderHistory();
+    }
   } catch (err) {
     showGuardrailBanner("Connection Error", err.message);
   }
@@ -209,14 +282,29 @@ function renderDashboard(state) {
 
   const statusPill = document.getElementById("po-status-pill");
   const dlBox = document.getElementById("download-actions");
+  const waOrdersBox = document.getElementById("whatsapp-orders-box");
+  whatsappSupplierMessages = po.whatsapp_supplier_messages || [];
   if (isApproved) {
     statusPill.innerText = "Approved & Ready";
     statusPill.className = "px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800";
     dlBox.classList.remove("hidden");
+    if (waOrdersBox) {
+      waOrdersBox.innerHTML = whatsappSupplierMessages
+        .map(
+          (msgObj, idx) => `
+          <button type="button" onclick="copySupplierWhatsAppOrder(${idx}, this)"
+            class="w-full py-2 px-3 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-xs font-semibold text-emerald-800 flex items-center justify-center gap-1.5 transition">
+            <i data-lucide="message-square" class="w-3.5 h-3.5"></i>
+            <span>Copy WhatsApp Order — ${escapedUserText(msgObj.supplier_name)}</span>
+          </button>`
+        )
+        .join("");
+    }
   } else {
     statusPill.innerText = "Waiting for Approval";
     statusPill.className = "px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800";
     dlBox.classList.add("hidden");
+    if (waOrdersBox) waOrdersBox.innerHTML = "";
   }
 
   const pct = budget > 0 ? Math.min(100, ((spent / budget) * 100).toFixed(1)) : 0;
@@ -479,6 +567,7 @@ async function submitChatMessage(message) {
         thread_id: currentThreadId,
         message: message,
         history: chatHistory,
+        strict_offline_mode: isStrictOfflineMode(),
       }),
     });
     if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
@@ -486,10 +575,145 @@ async function submitChatMessage(message) {
     const reply = data.reply || "Unable to generate response.";
     appendChatBubble("assistant", reply, Boolean(data.guardrail_triggered));
     chatHistory.push({ role: "assistant", content: reply });
+    updatePrivacyPill(data.privacy_mode);
+    const previewEl = document.getElementById("masked-preview-text");
+    if (previewEl) {
+      previewEl.innerText = data.masked_prompt_preview || "No external payload generated.";
+    }
   } catch (err) {
     if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
     appendChatBubble("assistant", `Error contacting assistant: ${err.message}`, true);
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+function copySupplierWhatsAppOrder(idx, btnEl) {
+  const item = whatsappSupplierMessages[idx];
+  if (!item || !item.message) return;
+  copyTextWithFeedback(item.message, btnEl, btnEl.innerHTML);
+}
+
+async function copyExpiryPromo() {
+  const btnEl = document.getElementById("btn-copy-promo");
+  let promo = currentExpiryPromo;
+  if (!promo) {
+    try {
+      const res = await fetch("/api/expiry-promo");
+      const data = await res.json();
+      promo = data.promo_message || "";
+    } catch (e) {}
+  }
+  if (!promo) {
+    showGuardrailBanner("No Active Promo", "There are no expiring items eligible for a clearance promo right now.");
+    return;
+  }
+  copyTextWithFeedback(promo, btnEl, btnEl ? btnEl.innerHTML : "");
+}
+
+async function loadOrderHistory() {
+  const tbody = document.getElementById("orders-history-body");
+  if (!tbody) return;
+  try {
+    const res = await fetch("/api/orders");
+    const data = await res.json();
+    const orders = data.orders || [];
+    if (orders.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-400">No past approved orders yet.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = orders
+      .map(
+        (o) => `
+        <tr class="hover:bg-slate-50">
+          <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(o.po_id)}</td>
+          <td class="py-3 px-4 text-slate-600">${escapedUserText(o.created_at)}</td>
+          <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(o.budget_lkr)}</td>
+          <td class="py-3 px-4 text-right font-bold text-emerald-700">LKR ${fmtLKR(o.total_spent_lkr)}</td>
+          <td class="py-3 px-4 text-center"><span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">${escapedUserText(o.status)}</span></td>
+          <td class="py-3 px-4 text-right text-slate-700">${(o.items || []).length} items</td>
+        </tr>`
+      )
+      .join("");
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-400">Unable to load order history.</td></tr>`;
+  }
+}
+
+async function parseSupplierWhatsApp() {
+  const input = document.getElementById("wa-supplier-input");
+  const statusEl = document.getElementById("wa-status-msg");
+  const previewBox = document.getElementById("wa-preview-box");
+  const previewBody = document.getElementById("wa-preview-body");
+  const rawText = (input ? input.value : "").trim();
+  if (!rawText) {
+    if (statusEl) statusEl.innerText = "Please paste a supplier message first.";
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/suppliers/parse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ raw_text: rawText }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.guardrail_blocked) {
+      if (previewBox) previewBox.classList.add("hidden");
+      if (statusEl) statusEl.innerText = data.error || "Message blocked by safety check.";
+      return;
+    }
+
+    pendingSupplierUpdates = data.proposed_updates || [];
+    if (pendingSupplierUpdates.length === 0) {
+      if (previewBox) previewBox.classList.add("hidden");
+      if (statusEl) statusEl.innerText = "No matching product updates found in that message.";
+      return;
+    }
+
+    if (previewBody) {
+      previewBody.innerHTML = pendingSupplierUpdates
+        .map(
+          (u) => `
+          <tr>
+            <td class="py-2 px-3 font-semibold text-slate-900">${escapedUserText(u.product_name)}</td>
+            <td class="py-2 px-3 text-slate-600">${escapedUserText(u.supplier_name)}</td>
+            <td class="py-2 px-3 text-right text-slate-500">LKR ${fmtLKR(u.old_price)}</td>
+            <td class="py-2 px-3 text-right font-bold text-blue-700">LKR ${fmtLKR(u.new_price)}</td>
+            <td class="py-2 px-3 text-center">${u.new_in_stock ? '<span class="text-emerald-700 font-semibold">In Stock</span>' : '<span class="text-rose-600 font-semibold">Out of Stock</span>'}</td>
+          </tr>`
+        )
+        .join("");
+    }
+    if (previewBox) previewBox.classList.remove("hidden");
+    if (statusEl) statusEl.innerText = `Found ${pendingSupplierUpdates.length} update(s) for ${data.supplier_name}. Review and confirm below.`;
+  } catch (err) {
+    if (statusEl) statusEl.innerText = `Error parsing message: ${err.message}`;
+  }
+}
+
+async function applySupplierWhatsApp() {
+  const statusEl = document.getElementById("wa-status-msg");
+  const previewBox = document.getElementById("wa-preview-box");
+  if (!pendingSupplierUpdates.length) return;
+
+  try {
+    const res = await fetch("/api/suppliers/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates: pendingSupplierUpdates }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (statusEl) statusEl.innerText = "Could not save supplier updates.";
+      return;
+    }
+    pendingSupplierUpdates = [];
+    if (previewBox) previewBox.classList.add("hidden");
+    if (statusEl) {
+      statusEl.innerText = `Saved ${data.applied_count} supplier update(s). Click "Create My Shopping Plan" to recalculate with new prices.`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.innerText = `Error saving updates: ${err.message}`;
   }
 }
