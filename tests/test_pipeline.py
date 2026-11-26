@@ -217,6 +217,12 @@ def test_merchant_rules_crud_and_replan_persistence():
         upsert_merchant_rule({"sku_id": "SKU-002", "max_order_qty": 0})
 
     with pytest.raises(ValueError):
+        upsert_merchant_rule({"sku_id": "SKU-002", "max_order_qty": 3.5})
+
+    with pytest.raises(ValueError):
+        upsert_merchant_rule({"sku_id": "SKU-002", "max_order_qty": True})
+
+    with pytest.raises(ValueError):
         upsert_merchant_rule({"sku_id": "SKU-002", "preferred_supplier_id": "SUP-01", "blocked_supplier_id": "SUP-01"})
 
     inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
@@ -242,4 +248,33 @@ def test_merchant_rules_crud_and_replan_persistence():
     assert isinstance(resumed.get("applied_rules"), list)
     sugar_items = [it for it in resumed["optimized_items"] if it["sku_id"] == "SKU-002"]
     assert not sugar_items or sugar_items[0]["units_ordered"] <= 10
+
+    # Partial rule save on second replan merges with existing max_order_qty=10
+    resumed_pref = resume_pipeline_with_approval(
+        approved=False,
+        rejection_reason="prefer Pettah Central for White Sugar",
+        thread_id=tid,
+        save_as_rule=True,
+    )
+    sugar_rules_after = [r for r in list_merchant_rules() if r["sku_id"] == "SKU-002"]
+    assert sugar_rules_after
+    assert sugar_rules_after[0]["max_order_qty"] == 10
+    assert sugar_rules_after[0]["preferred_supplier_id"] == "SUP-02"
+    sugar_items_after = [it for it in resumed_pref["optimized_items"] if it["sku_id"] == "SKU-002"]
+    assert not sugar_items_after or (
+        sugar_items_after[0]["units_ordered"] <= 10
+        and sugar_items_after[0]["supplier_id"] == "SUP-02"
+    )
+
+    # Rejecting with "never order White Sugar" & save_as_rule=True excludes SKU-002 immediately AND persists blocked_sku=True
+    resumed_block = resume_pipeline_with_approval(
+        approved=False,
+        rejection_reason="never order White Sugar",
+        thread_id=tid,
+        save_as_rule=True,
+    )
+    sugar_rules_blocked = [r for r in list_merchant_rules() if r["sku_id"] == "SKU-002"]
+    assert sugar_rules_blocked and sugar_rules_blocked[0]["blocked_sku"] is True
+    assert all(it["sku_id"] != "SKU-002" for it in resumed_block["optimized_items"])
+
     assert delete_merchant_rule("SKU-002") is True

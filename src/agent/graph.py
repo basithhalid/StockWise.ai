@@ -236,8 +236,30 @@ def replan_node(state: RestockState) -> Dict[str, Any]:
                 state.inventory_records,
                 state.supplier_quotes,
             )
+            existing_by_sku = {r["sku_id"]: r for r in list_merchant_rules(enabled_only=False)}
             for rule in extracted_rules:
-                upsert_merchant_rule(rule)
+                prev = existing_by_sku.get(rule["sku_id"])
+                if prev:
+                    merged = dict(prev)
+                    merged["enabled"] = True
+                    if rule.get("blocked_sku"):
+                        merged["blocked_sku"] = True
+                    if rule.get("max_order_qty") is not None:
+                        merged["max_order_qty"] = rule["max_order_qty"]
+                    if rule.get("preferred_supplier_id"):
+                        merged["preferred_supplier_id"] = rule["preferred_supplier_id"]
+                        if merged.get("blocked_supplier_id") == merged["preferred_supplier_id"]:
+                            merged["blocked_supplier_id"] = None
+                    if rule.get("blocked_supplier_id"):
+                        merged["blocked_supplier_id"] = rule["blocked_supplier_id"]
+                        if merged.get("preferred_supplier_id") == merged["blocked_supplier_id"]:
+                            merged["preferred_supplier_id"] = None
+                    if rule.get("notes"):
+                        merged["notes"] = rule["notes"]
+                    rule_to_save = merged
+                else:
+                    rule_to_save = rule
+                upsert_merchant_rule(rule_to_save)
             if extracted_rules:
                 logs.append(f"Saved {len(extracted_rules)} standing merchant rule(s) from feedback.")
                 logs_updated = True

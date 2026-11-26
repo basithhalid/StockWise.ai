@@ -235,3 +235,98 @@ def test_extract_standing_rules_from_feedback():
     assert len(sku_block) == 1
     assert sku_block[0]["sku_id"] == "SKU-002"
     assert sku_block[0]["blocked_sku"] is True
+
+
+def test_fix_round_1_extraction_and_optimizer_edge_cases():
+    inventory = [
+        {"sku_id": "SKU-002", "product_name": "White Sugar 1kg"},
+        {"sku_id": "SKU-004", "product_name": "Keeri Samba Rice 5kg"},
+    ]
+    quotes = [
+        {"sku_id": "SKU-002", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors", "unit_price_lkr": 255.0, "moq": 5, "in_stock": True},
+        {"sku_id": "SKU-002", "supplier_id": "SUP-02", "supplier_name": "Pettah Central Traders", "unit_price_lkr": 260.0, "moq": 2, "in_stock": True},
+    ]
+
+    # 1. Digits inside SKU-002 / SUP-01 must NOT be captured as cap quantity
+    sku_id_cap = extract_standing_rules_from_feedback(
+        "limit SKU-002 to 10",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    assert len(sku_id_cap) == 1
+    assert sku_id_cap[0]["sku_id"] == "SKU-002"
+    assert sku_id_cap[0]["max_order_qty"] == 10
+
+    sup_id_cap = extract_standing_rules_from_feedback(
+        "cap SUP-01 Rice at 10",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    assert len(sup_id_cap) == 1
+    assert sup_id_cap[0]["sku_id"] == "SKU-004"
+    assert sup_id_cap[0]["max_order_qty"] == 10
+
+    # 2. Unmatched supplier in "block <supplier> for <product>" must NOT set blocked_sku=True
+    unknown_sup_block = extract_standing_rules_from_feedback(
+        "block Unknown Traders for White Sugar",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    assert all(r.get("blocked_sku", False) is False for r in unknown_sup_block)
+
+    # 3. Word-boundary matching: "lower the price of Sugar" must NOT match Rice
+    price_phrase = extract_standing_rules_from_feedback(
+        "lower the price of White Sugar",
+        inventory_records=inventory,
+        supplier_quotes=quotes,
+    )
+    assert all(r["sku_id"] != "SKU-004" for r in price_phrase)
+
+    # 4. "never order White Sugar" immediately excludes SKU-002 even when blocked_sku=True rule also exists
+    deficits = [
+        {"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "units_needed": 10, "abc_tier": "A", "urgency": "CRITICAL"},
+        {"sku_id": "SKU-004", "product_name": "Keeri Samba Rice 5kg", "units_needed": 10, "abc_tier": "A", "urgency": "HIGH"},
+    ]
+    all_quotes = quotes + [
+        {"sku_id": "SKU-004", "supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors", "unit_price_lkr": 1400.0, "moq": 2, "in_stock": True},
+    ]
+    block_plan = optimize_purchasing_plan(
+        budget_lkr=30000.0,
+        deficits=deficits,
+        supplier_quotes=all_quotes,
+        merchant_feedback="never order White Sugar",
+        merchant_rules=[{"sku_id": "SKU-002", "blocked_sku": True, "enabled": True}],
+    )
+    assert all(it["sku_id"] != "SKU-002" for it in block_plan["items"])
+
+    # 5. "prefer Pettah Central for White Sugar" must NOT override standing max_order_qty=6
+    pref_plan = optimize_purchasing_plan(
+        budget_lkr=30000.0,
+        deficits=deficits,
+        supplier_quotes=all_quotes,
+        merchant_feedback="prefer Pettah Central for White Sugar",
+        merchant_rules=[{"sku_id": "SKU-002", "max_order_qty": 6, "preferred_supplier_id": "SUP-02", "enabled": True}],
+    )
+    sugar_items = [it for it in pref_plan["items"] if it["sku_id"] == "SKU-002"]
+    assert len(sugar_items) == 1
+    assert sugar_items[0]["units_ordered"] == 6
+    assert sugar_items[0]["supplier_id"] == "SUP-02"
+
+    # 6. Preferred-supplier MOQ/stockout fallback selects cheapest FEASIBLE quote (sorted_quotes[1])
+    fallback_deficits = [
+        {"sku_id": "SKU-X", "product_name": "Special Tea", "units_needed": 4, "abc_tier": "A", "urgency": "HIGH"},
+    ]
+    fallback_quotes = [
+        {"sku_id": "SKU-X", "supplier_id": "SUP-03", "supplier_name": "High MOQ Cheap", "unit_price_lkr": 100.0, "moq": 6, "in_stock": True},
+        {"sku_id": "SKU-X", "supplier_id": "SUP-01", "supplier_name": "Feasible Backup", "unit_price_lkr": 120.0, "moq": 2, "in_stock": True},
+        {"sku_id": "SKU-X", "supplier_id": "SUP-02", "supplier_name": "Preferred OOS", "unit_price_lkr": 95.0, "moq": 2, "in_stock": False},
+    ]
+    fb_plan = optimize_purchasing_plan(
+        budget_lkr=5000.0,
+        deficits=fallback_deficits,
+        supplier_quotes=fallback_quotes,
+        merchant_rules=[{"sku_id": "SKU-X", "preferred_supplier_id": "SUP-02", "enabled": True}],
+    )
+    assert len(fb_plan["items"]) == 1
+    assert fb_plan["items"][0]["supplier_id"] == "SUP-01"
+    assert fb_plan["items"][0]["units_ordered"] == 4

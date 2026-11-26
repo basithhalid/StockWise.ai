@@ -44,26 +44,79 @@ def _split_feedback_clauses(feedback: str) -> List[str]:
 
 def _token_matches_clause(product_tokens: List[str], clause: str) -> bool:
     """
-    Matches product keywords against a user feedback clause, tolerating minor typos (e.g. 'whote sugar').
+    Matches product keywords against a user feedback clause using word boundaries,
+    tolerating minor typos on longer keywords (e.g. 'whote sugar').
     """
     clause_words = [w for w in re.split(r"\W+", clause.lower()) if len(w) >= 3]
     for pt in product_tokens:
-        if pt in clause:
+        if re.search(rf"\b{re.escape(pt)}\b", clause):
             return True
-        for cw in clause_words:
-            if SequenceMatcher(None, pt, cw).ratio() >= 0.80:
-                return True
+        if len(pt) >= 5:
+            for cw in clause_words:
+                if len(cw) >= 5 and SequenceMatcher(None, pt, cw).ratio() >= 0.80:
+                    return True
     return False
 
 
-def _feedback_targets_sku(product_name: str, sku_id: str, feedback: Optional[str]) -> bool:
-    """Returns True if explicit one-off feedback directly mentions this SKU."""
+def _unique_suppliers(supplier_quotes: Optional[List[Dict[str, Any]]]) -> List[Tuple[str, str]]:
+    """Extracts a deduplicated list of (supplier_id, supplier_name) pairs."""
+    suppliers_seen: Dict[str, str] = {}
+    for q in (supplier_quotes or []):
+        sup_id = str(q.get("supplier_id") or "").strip()
+        if sup_id and sup_id not in suppliers_seen:
+            suppliers_seen[sup_id] = str(q.get("supplier_name") or "").strip()
+    return list(suppliers_seen.items())
+
+
+def _analyze_supplier_clause(
+    clause_lower: str,
+    suppliers: List[Tuple[str, str]],
+) -> Tuple[bool, Optional[str], bool, bool]:
+    """
+    Detects whether a clause expresses supplier preference/avoidance (e.g. 'prefer Pettah Central for Eggs',
+    'block SUP-01 for Rice', 'block Unknown Traders for White Sugar') rather than a SKU-level action.
+    """
+    has_pref_verb = bool(re.search(r"\b(?:prefer|always\s+use)\b", clause_lower))
+    has_avoid_verb = bool(re.search(r"\b(?:avoid|never\s+use|block)\b", clause_lower))
+    has_supplier_for = bool(
+        re.search(r"\b(?:prefer|always\s+use|avoid|never\s+use|block)\s+.+?\s+\bfor\b\s+", clause_lower)
+    )
+    matched_supplier_id = (
+        _match_supplier_in_clause(clause_lower, suppliers)
+        if (has_pref_verb or has_avoid_verb)
+        else None
+    )
+    is_supplier_scoped = bool(matched_supplier_id) or has_supplier_for
+    return is_supplier_scoped, matched_supplier_id, has_pref_verb, has_avoid_verb
+
+
+def _feedback_targets_qty_override(
+    product_name: str,
+    sku_id: str,
+    feedback: Optional[str],
+    suppliers: Optional[List[Tuple[str, str]]] = None,
+) -> bool:
+    """
+    Returns True only if explicit one-off feedback requests a non-removal quantity/inclusion
+    override for this SKU (ignoring supplier-scoped phrases and SKU removal phrases).
+    """
     if not feedback or feedback.strip().lower() in ("", "invalid feedback"):
         return False
     tokens = _build_product_tokens(product_name, sku_id)
+    remove_pattern = r"\b(?:remove|exclude|skip|without|cancel|zero|never\s+order|block)\b|\bno\s+"
+    sup_list = suppliers or []
+
     for clause in _split_feedback_clauses(feedback):
-        if re.search(rf"\b{re.escape(sku_id.lower())}\b", clause) or _token_matches_clause(tokens, clause):
-            return True
+        is_supplier_scoped, _, _, _ = _analyze_supplier_clause(clause, sup_list)
+        if is_supplier_scoped:
+            continue
+        if not (re.search(rf"\b{re.escape(sku_id.lower())}\b", clause) or _token_matches_clause(tokens, clause)):
+            continue
+        num_match = re.search(r"(?<!-)\b(\d+)\b(?!-)", clause)
+        num_val = int(num_match.group(1)) if num_match else None
+        if re.search(remove_pattern, clause) and (num_val is None or num_val == 0):
+            continue
+        return True
     return False
 
 
@@ -109,12 +162,7 @@ def extract_standing_rules_from_feedback(
     if not feedback or feedback.strip().lower() in ("", "invalid feedback"):
         return []
 
-    suppliers_seen: Dict[str, str] = {}
-    for q in (supplier_quotes or []):
-        sup_id = str(q.get("supplier_id") or "").strip()
-        if sup_id and sup_id not in suppliers_seen:
-            suppliers_seen[sup_id] = str(q.get("supplier_name") or "").strip()
-    suppliers = list(suppliers_seen.items())
+    suppliers = _unique_suppliers(supplier_quotes)
 
     sku_catalog: List[Tuple[str, List[str]]] = []
     for rec in inventory_records:
@@ -127,17 +175,13 @@ def extract_standing_rules_from_feedback(
     rules_by_sku: Dict[str, Dict[str, Any]] = {}
 
     for clause in _split_feedback_clauses(feedback):
-        has_pref_verb = bool(re.search(r"\b(?:prefer|always\s+use)\b", clause))
-        has_avoid_verb = bool(re.search(r"\b(?:avoid|never\s+use|block)\b", clause))
-        matched_supplier_id = (
-            _match_supplier_in_clause(clause, suppliers)
-            if (has_pref_verb or has_avoid_verb)
-            else None
+        is_supplier_scoped, matched_supplier_id, has_pref_verb, has_avoid_verb = _analyze_supplier_clause(
+            clause, suppliers
         )
 
         # Restrict SKU search to the 'for <product>' target when a supplier clause specifies one
         sku_search_text = clause
-        if matched_supplier_id:
+        if is_supplier_scoped:
             for_match = re.search(r"\bfor\s+(.+)$", clause)
             if for_match:
                 sku_search_text = for_match.group(1).strip()
@@ -148,7 +192,7 @@ def extract_standing_rules_from_feedback(
             if re.search(rf"\b{re.escape(sku_id.lower())}\b", sku_search_text)
             or _token_matches_clause(tokens, sku_search_text)
         ]
-        if not matched_skus and sku_search_text != clause:
+        if not matched_skus and sku_search_text != clause and matched_supplier_id:
             matched_skus = [
                 sku_id
                 for sku_id, tokens in sku_catalog
@@ -158,15 +202,23 @@ def extract_standing_rules_from_feedback(
         if not matched_skus:
             continue
 
-        cap_match = re.search(r"\b(?:cap|limit|max|maximum|no\s+more\s+than)\b.*?\b(\d+)\b", clause)
+        cap_match = re.search(
+            r"\b(?:cap|limit|max|maximum|no\s+more\s+than)\b.*?(?<!-)\b(\d+)\b(?!-)",
+            clause,
+        )
         cap_qty: Optional[int] = int(cap_match.group(1)) if cap_match else None
 
         is_sku_block = bool(re.search(r"\b(?:never\s+order|exclude|remove)\b", clause)) or (
-            bool(re.search(r"\bblock\b", clause)) and matched_supplier_id is None
+            bool(re.search(r"\bblock\b", clause)) and not is_supplier_scoped
         )
         if cap_qty == 0:
             is_sku_block = True
             cap_qty = None
+
+        has_supplier_action = bool(matched_supplier_id and (has_pref_verb or has_avoid_verb))
+        has_cap_action = cap_qty is not None and cap_qty > 0
+        if not (is_sku_block or has_cap_action or has_supplier_action):
+            continue
 
         for sku_id in matched_skus:
             entry = rules_by_sku.setdefault(
@@ -183,9 +235,9 @@ def extract_standing_rules_from_feedback(
             )
             if is_sku_block:
                 entry["blocked_sku"] = True
-            if cap_qty is not None and cap_qty > 0:
+            if has_cap_action:
                 entry["max_order_qty"] = cap_qty
-            if matched_supplier_id:
+            if has_supplier_action:
                 if has_pref_verb:
                     entry["preferred_supplier_id"] = matched_supplier_id
                 elif has_avoid_verb:
@@ -200,7 +252,8 @@ def _apply_feedback_constraints(
     base_weight: float,
     base_max_units: int,
     current_ordered_qty: int,
-    feedback: Optional[str]
+    feedback: Optional[str],
+    suppliers: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[float, int, int]:
     """
     Translates natural-language merchant replanning instructions into MILP priority weights and
@@ -208,17 +261,18 @@ def _apply_feedback_constraints(
     - 'reduce white sugar by 2 units' -> locks/caps sugar at max(0, current_ordered_qty - 2)
     - 'add 5 units of dhal' -> boosts weight and targets current_ordered_qty + 5
     - 'set sugar to 40 units' -> caps/targets 40 units
-    - 'remove sugar' -> (0, 0)
+    - 'remove sugar' / 'never order sugar' / 'block sugar' -> (0, 0)
     """
     if not feedback or feedback.strip().lower() in ("", "invalid feedback"):
         return base_weight, 0, base_max_units
 
     tokens = _build_product_tokens(product_name, sku_id)
     clauses = _split_feedback_clauses(feedback)
+    sup_list = suppliers or []
     boost_verbs = ("add", "more", "prioritize", "increase", "include", "prefer", "focus", "extra", "boost", "buy", "plus")
     reduce_verbs = ("reduce", "less", "cut", "lower", "decrease", "minus", "subtract", "drop", "trim")
     set_verbs = ("set", "make", "limit", "cap", "only", "exactly")
-    remove_verbs = ("remove", "exclude", "skip", "no ", "without", "cancel", "zero")
+    remove_verbs = ("remove", "exclude", "skip", "no ", "without", "cancel", "zero", "never order", "block")
 
     weight = base_weight
     min_units = 0
@@ -226,14 +280,17 @@ def _apply_feedback_constraints(
     ref_qty = current_ordered_qty if current_ordered_qty > 0 else base_max_units
 
     for clause in clauses:
+        is_supplier_scoped, _, _, _ = _analyze_supplier_clause(clause, sup_list)
+        if is_supplier_scoped:
+            continue
         if not _token_matches_clause(tokens, clause):
             continue
 
-        # Check for an explicit number in this clause (e.g., "by 2", "2 units", "to 40")
-        num_match = re.search(r"\b(\d+)\b", clause)
+        # Check for an explicit standalone number (ignore digits inside hyphenated codes like SKU-002 / SUP-01)
+        num_match = re.search(r"(?<!-)\b(\d+)\b(?!-)", clause)
         num_val = int(num_match.group(1)) if num_match else None
 
-        # 1. Complete removal ('remove sugar', '0 sugar')
+        # 1. Complete removal ('remove sugar', 'never order sugar', 'block sugar', '0 sugar')
         if any(v in clause for v in remove_verbs) and (num_val is None or num_val == 0):
             return weight * 0.01, 0, 0
 
@@ -316,6 +373,7 @@ def optimize_purchasing_plan(
 
     candidates = []
     applied_rules: List[Dict[str, Any]] = []
+    suppliers = _unique_suppliers(supplier_quotes)
     has_explicit_feedback = bool(
         merchant_feedback and merchant_feedback.strip().lower() not in ("", "invalid feedback")
     )
@@ -329,8 +387,8 @@ def optimize_purchasing_plan(
             continue
 
         rule = rules_by_sku.get(sku)
-        feedback_targeted = has_explicit_feedback and _feedback_targets_sku(
-            str(item["product_name"]), sku, merchant_feedback
+        feedback_targeted = has_explicit_feedback and _feedback_targets_qty_override(
+            str(item["product_name"]), sku, merchant_feedback, suppliers=suppliers
         )
 
         if rule and rule.get("blocked_sku"):
@@ -383,7 +441,8 @@ def optimize_purchasing_plan(
             base_weight=weight,
             base_max_units=max_u,
             current_ordered_qty=cur_ordered,
-            feedback=merchant_feedback
+            feedback=merchant_feedback,
+            suppliers=suppliers,
         )
 
         if rule and rule.get("max_order_qty") is not None:
@@ -406,14 +465,20 @@ def optimize_purchasing_plan(
             continue
 
         sorted_quotes = sorted(quotes, key=lambda x: x["unit_price_lkr"])
-        best_quote = sorted_quotes[0]
+        allow_moq_override = bool(has_explicit_feedback and adj_weight != weight)
+        feasible_quotes = (
+            sorted_quotes
+            if allow_moq_override
+            else [q for q in sorted_quotes if max(1, int(q.get("moq", 1))) <= adj_max_units]
+        )
+        best_quote = feasible_quotes[0] if feasible_quotes else sorted_quotes[0]
         if rule and rule.get("preferred_supplier_id"):
             pref_sup = str(rule["preferred_supplier_id"])
             pref_matches = [q for q in sorted_quotes if str(q.get("supplier_id")) == pref_sup]
             if pref_matches:
                 pref_quote = pref_matches[0]
                 pref_moq = max(1, int(pref_quote.get("moq", 1)))
-                if pref_moq <= adj_max_units:
+                if pref_moq <= adj_max_units or allow_moq_override:
                     best_quote = pref_quote
                     applied_rules.append({
                         "sku_id": sku,
@@ -442,7 +507,7 @@ def optimize_purchasing_plan(
         moq_val = max(1, int(best_quote.get("moq", 1)))
 
         # Enforce MOQ unless explicit merchant feedback targeted a smaller quantity
-        eff_moq = min(moq_val, adj_max_units) if (has_explicit_feedback and adj_weight != weight) else moq_val
+        eff_moq = min(moq_val, adj_max_units) if allow_moq_override else moq_val
         if adj_max_units < eff_moq:
             continue
 

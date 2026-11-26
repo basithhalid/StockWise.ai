@@ -280,8 +280,13 @@ def upsert_merchant_rule(rule: Dict[str, Any], db_path: Optional[str] = None) ->
     if raw_max is None or raw_max == "":
         max_order_qty: Optional[int] = None
     else:
-        if isinstance(raw_max, bool):
+        if isinstance(raw_max, (bool, float)):
             raise ValueError("max_order_qty must be a positive integer.")
+        if isinstance(raw_max, str):
+            cleaned_max = raw_max.strip()
+            if not cleaned_max.isdigit():
+                raise ValueError("max_order_qty must be a positive integer.")
+            raw_max = cleaned_max
         try:
             max_order_qty = int(raw_max)
         except (TypeError, ValueError) as exc:
