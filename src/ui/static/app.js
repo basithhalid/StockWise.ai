@@ -123,7 +123,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   refreshIcons();
   updatePrivacyPill();
-  runAnalysis();
+  toggleUploaders();
   loadOrderHistory();
   loadMerchantRules();
 });
