@@ -608,3 +608,90 @@ def test_calibration_and_outcome_errors_fall_back_safely(monkeypatch, caplog):
         exp_res = agent_graph.export_order_node(exp_state)
     assert exp_res["final_purchase_order"]["status"] == "APPROVED"
     assert any("PO-CAL-FAIL-001" in rec.message for rec in caplog.records)
+
+
+def test_po_audit_budget_concentration_guidance_and_shortfall():
+    from src.agent.po_audit import audit_purchase_order
+
+    # 1. Single dominating SKU (excess horizon padding) + 2 feasible skipped SKUs + 1 blocked + 1 expiry-capped
+    dom_po = {
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 28600.0,
+        "rationale": "Allocated LKR 28,600.00 to White Sugar 1kg.",
+        "items": [
+            {
+                "sku_id": "SKU-002",
+                "product_name": "White Sugar 1kg",
+                "units_ordered": 110,
+                "unit_price_lkr": 260.0,
+                "total_cost_lkr": 28600.0,
+                "moq": 20,
+                "confidence_level": "HIGH",
+            }
+        ],
+    }
+    dom_state = {
+        "deficits": [
+            {"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "current_stock": 5, "min_safety_stock": 25, "units_needed": 110, "unit_cost_lkr": 260.0},
+            {"sku_id": "SKU-005", "product_name": "Cream Cracker", "current_stock": 4, "min_safety_stock": 15, "units_needed": 35, "unit_cost_lkr": 420.0},
+            {"sku_id": "SKU-007", "product_name": "Lemon Soap", "current_stock": 12, "min_safety_stock": 20, "units_needed": 30, "unit_cost_lkr": 140.0},
+            {"sku_id": "SKU-BLK", "product_name": "Blocked Biscuit", "current_stock": 0, "min_safety_stock": 10, "units_needed": 20, "unit_cost_lkr": 200.0},
+            {"sku_id": "SKU-EXP", "product_name": "Expiring Milk", "current_stock": 10, "min_safety_stock": 10, "units_needed": 15, "unit_cost_lkr": 500.0},
+        ],
+        "supplier_quotes": [
+            {"sku_id": "SKU-005", "supplier_id": "SUP-01", "unit_price_lkr": 400.0, "moq": 10, "in_stock": True},
+            {"sku_id": "SKU-007", "supplier_id": "SUP-01", "unit_price_lkr": 140.0, "moq": 20, "in_stock": True},
+        ],
+        "expiry_alerts": [{"sku_id": "SKU-EXP", "days_to_expiry": 2}],
+        "overstock_items": [],
+        "applied_rules": [{"sku_id": "SKU-BLK", "action": "blocked_sku", "detail": "Blocked"}],
+    }
+    dom_res = audit_purchase_order(dom_po, dom_state)
+    assert dom_res["status"] == "WARNINGS"
+    conc_checks = [c for c in dom_res["checks"] if c["code"] == "budget_concentration"]
+    assert len(conc_checks) == 1
+    assert "5,200" in conc_checks[0]["message"]
+    assert not any(c["code"] == "budget_shortfall" for c in dom_res["checks"])
+
+    guidance = dom_res["budget_guidance"]
+    assert guidance["recommended_item_budget_lkr"] == 5200.0  # 20 survival/MOQ units * 260
+    assert guidance["unallocated_feasible_count"] == 2
+    assert {u["sku_id"] for u in guidance["unallocated_feasible_skus"]} == {"SKU-005", "SKU-007"}
+    assert guidance["min_unlock_next_budget_lkr"] == 31400.0  # 28600 + min(4000, 2800)
+    assert guidance["min_moq_all_deficits_budget_lkr"] == 12000.0  # 5200 + 4000 + 2800
+    assert guidance["full_horizon_budget_lkr"] == 46800.0  # 28600 + 35*400 + 30*140
+
+    # 2. Balanced split across 2 SKUs with 1 feasible skipped deficit -> budget_shortfall
+    split_po = {
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 10000.0,
+        "rationale": "Allocated LKR 10,000.00.",
+        "items": [
+            {"sku_id": "SKU-A", "product_name": "Item A", "units_ordered": 10, "unit_price_lkr": 500.0, "total_cost_lkr": 5000.0, "moq": 5, "confidence_level": "HIGH"},
+            {"sku_id": "SKU-B", "product_name": "Item B", "units_ordered": 10, "unit_price_lkr": 500.0, "total_cost_lkr": 5000.0, "moq": 5, "confidence_level": "HIGH"},
+        ],
+    }
+    split_state = {
+        "deficits": [
+            {"sku_id": "SKU-A", "product_name": "Item A", "current_stock": 0, "min_safety_stock": 5, "units_needed": 10, "unit_cost_lkr": 500.0},
+            {"sku_id": "SKU-B", "product_name": "Item B", "current_stock": 0, "min_safety_stock": 5, "units_needed": 10, "unit_cost_lkr": 500.0},
+            {"sku_id": "SKU-C", "product_name": "Item C", "current_stock": 0, "min_safety_stock": 5, "units_needed": 12, "unit_cost_lkr": 300.0},
+        ],
+        "supplier_quotes": [{"sku_id": "SKU-C", "supplier_id": "SUP-01", "unit_price_lkr": 300.0, "moq": 10, "in_stock": True}],
+        "expiry_alerts": [],
+        "overstock_items": [],
+        "applied_rules": [],
+    }
+    split_res = audit_purchase_order(split_po, split_state)
+    assert split_res["status"] == "WARNINGS"
+    assert [c["code"] for c in split_res["checks"]] == ["budget_shortfall"]
+    assert split_res["budget_guidance"]["recommended_item_budget_lkr"] == 5000.0
+    assert split_res["budget_guidance"]["min_unlock_next_budget_lkr"] == 13000.0
+    assert split_res["budget_guidance"]["full_horizon_budget_lkr"] == 13600.0
+
+    # 3. Zero-allocation PO when budget < cheapest MOQ -> budget_shortfall
+    zero_po = {"budget_limit_lkr": 1000.0, "total_spent_lkr": 0.0, "rationale": "", "items": []}
+    zero_res = audit_purchase_order(zero_po, split_state)
+    assert zero_res["status"] == "WARNINGS"
+    assert [c["code"] for c in zero_res["checks"]] == ["budget_shortfall"]
+    assert zero_res["budget_guidance"]["unallocated_feasible_count"] == 3

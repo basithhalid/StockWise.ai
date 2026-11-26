@@ -319,11 +319,34 @@ class PrivacyShield:
                 "reason": reason,
             })
 
+        audit_report = state.get("audit_report") or (state.get("final_purchase_order") or {}).get("audit_report") or {}
+        raw_guidance = audit_report.get("budget_guidance") or {}
+        masked_guidance = {}
+        if isinstance(raw_guidance, dict) and raw_guidance:
+            masked_guidance = {
+                "recommended_item_budget_lkr": raw_guidance.get("recommended_item_budget_lkr"),
+                "allocated_item_spend_lkr": raw_guidance.get("allocated_item_spend_lkr"),
+                "unallocated_feasible_count": raw_guidance.get("unallocated_feasible_count"),
+                "min_unlock_next_budget_lkr": raw_guidance.get("min_unlock_next_budget_lkr"),
+                "min_moq_all_deficits_budget_lkr": raw_guidance.get("min_moq_all_deficits_budget_lkr"),
+                "full_horizon_budget_lkr": raw_guidance.get("full_horizon_budget_lkr"),
+                "unallocated_feasible_items": [
+                    {
+                        "item": _item_token(u),
+                        "moq_unlock_cost_lkr": u.get("moq_unlock_cost_lkr"),
+                        "full_horizon_cost_lkr": u.get("full_horizon_cost_lkr"),
+                    }
+                    for u in (raw_guidance.get("unallocated_feasible_skus") or [])[:8]
+                    if isinstance(u, dict)
+                ],
+            }
+
         masked_summary = {
             "budget_utilization_pct": f"{util_pct}% (0% overrun)",
             "allocated_items": masked_items,
             "deficits": masked_deficits,
             "unallocated_deficits": unallocated_deficits,
+            "budget_guidance": masked_guidance,
             "supplier_options": supplier_options,
             "overstock": masked_overstock,
             "expiry_alerts": masked_expiry,

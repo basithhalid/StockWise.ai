@@ -274,6 +274,17 @@ else:
             st.warning(f"⚠️ **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
         elif audit_status == "CLEAN":
             st.success("✅ **Pre-Approval PO Self-Audit: CLEAN** — all deterministic safety checks passed.")
+        budget_guidance = audit_report.get("budget_guidance") or {}
+        if budget_guidance and (
+            int(budget_guidance.get("unallocated_feasible_count") or 0) > 0
+            or any(c.get("code") in ("budget_concentration", "budget_shortfall") for c in audit_checks)
+        ):
+            st.caption(
+                f"Budget Guidance — Lean Current List: LKR {float(budget_guidance.get('recommended_item_budget_lkr') or 0):,.2f} | "
+                f"Unlock Next / Min All MOQs: LKR {float(budget_guidance.get('min_unlock_next_budget_lkr') or 0):,.2f} / "
+                f"LKR {float(budget_guidance.get('min_moq_all_deficits_budget_lkr') or 0):,.2f} | "
+                f"Full Horizon: LKR {float(budget_guidance.get('full_horizon_budget_lkr') or 0):,.2f}"
+            )
 
         col_app, col_mod = st.columns(2)
         with col_app:

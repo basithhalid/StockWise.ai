@@ -338,13 +338,36 @@ function renderAuditBanner(auditReport) {
           )
           .join("")}</ul>`;
 
+  const guidance = auditReport.budget_guidance || null;
+  const hasBudgetWarning =
+    guidance &&
+    (Number(guidance.unallocated_feasible_count || 0) > 0 ||
+      checks.some((c) => c.code === "budget_concentration" || c.code === "budget_shortfall"));
+  const guidanceHtml = hasBudgetWarning
+    ? `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-current/15 text-[11px]">
+         <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
+           <div class="opacity-75 font-medium">Lean Current List (Safety+MOQ)</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.recommended_item_budget_lkr || 0))}</div>
+         </div>
+         <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
+           <div class="opacity-75 font-medium">Unlock Next / Min All MOQs</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.min_unlock_next_budget_lkr || 0))} / LKR ${escapedUserText(fmtLKR(guidance.min_moq_all_deficits_budget_lkr || 0))}</div>
+         </div>
+         <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
+           <div class="opacity-75 font-medium">Full Horizon (${escapedUserText(String(Number(guidance.unallocated_feasible_count || 0)))} skipped)</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.full_horizon_budget_lkr || 0))}</div>
+         </div>
+       </div>`
+    : "";
+
   box.className = `rounded-2xl border p-4 space-y-2 shadow-sm ${palette}`;
   box.innerHTML = `
     <div class="flex items-center justify-between gap-2">
       <span class="text-xs font-bold uppercase tracking-wide">Pre-Approval PO Self-Audit</span>
       <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${pillStyle}">${escapedUserText(status)}</span>
     </div>
-    ${checksHtml}`;
+    ${checksHtml}
+    ${guidanceHtml}`;
 }
 
 function renderAppliedRulesBox(appliedRules) {

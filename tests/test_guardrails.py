@@ -831,3 +831,63 @@ def test_chat_receipt_intent_case_insensitive_db_error_and_non_receipt_queries(t
     assert cloud_calls == []
 
 
+def test_copilot_and_privacy_include_budget_guidance():
+    from src.agent.orchestrator import chat_with_stockwise_agent
+    from src.agent.privacy import PrivacyShield
+
+    sample_state = {
+        "budget_lkr": 30000.0,
+        "total_allocated_cost": 28600.0,
+        "deficits": [
+            {"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "days_left": 0.7, "urgency": "CRITICAL", "current_stock": 5, "min_safety_stock": 25, "units_needed": 110},
+            {"sku_id": "SKU-005", "product_name": "Cream Cracker", "days_left": 0.8, "urgency": "CRITICAL", "current_stock": 4, "min_safety_stock": 15, "units_needed": 35},
+        ],
+        "optimized_items": [
+            {"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "units_ordered": 110, "unit_price_lkr": 260.0, "total_cost_lkr": 28600.0}
+        ],
+        "overstock_items": [],
+        "expiry_alerts": [],
+        "demand_trends": [],
+        "profitability_report": [],
+        "supplier_quotes": [],
+        "audit_report": {
+            "status": "WARNINGS",
+            "critical_count": 0,
+            "warning_count": 1,
+            "checks": [
+                {"code": "budget_concentration", "severity": "WARNING", "sku_id": "SKU-002", "message": "White Sugar 1kg consumes 96% of total PO spend."}
+            ],
+            "budget_guidance": {
+                "recommended_item_budget_lkr": 5200.0,
+                "allocated_item_spend_lkr": 28600.0,
+                "unallocated_feasible_count": 1,
+                "min_unlock_next_budget_lkr": 32600.0,
+                "min_moq_all_deficits_budget_lkr": 9200.0,
+                "full_horizon_budget_lkr": 43300.0,
+                "unallocated_feasible_skus": [
+                    {"sku_id": "SKU-005", "product_name": "Cream Cracker", "moq_unlock_cost_lkr": 4000.0, "full_horizon_cost_lkr": 14700.0}
+                ],
+            },
+        },
+    }
+
+    res = chat_with_stockwise_agent(
+        message="Why did one item use almost all my budget and what budget do you recommend?",
+        state=sample_state,
+        strict_offline_mode=True,
+    )
+    assert res["privacy_mode"] == "STRICT_OFFLINE"
+    assert "5,200" in res["reply"]
+    assert "32,600" in res["reply"]
+    assert "43,300" in res["reply"]
+
+    masked_summary, _, _ = PrivacyShield.mask_state_for_llm(sample_state)
+    mg = masked_summary.get("budget_guidance")
+    assert isinstance(mg, dict)
+    assert mg["recommended_item_budget_lkr"] == 5200.0
+    assert mg["min_unlock_next_budget_lkr"] == 32600.0
+    assert "White Sugar 1kg" not in str(mg)
+    assert "Cream Cracker" not in str(mg)
+    assert "SKU-005" not in str(mg)
+
+

@@ -285,17 +285,49 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
             lines.append("\n**Unusual Sales Spikes:** " + "; ".join([f"{s['product_name']} ({s['anomaly_note']})" for s in spikes]))
         return "\n".join(lines)
 
+    if any(k in q for k in ["budget", "concentrat", "dominat", "recommend", "unlock", "shortfall", "almost all", "96%"]):
+        audit_report = state.get("audit_report") or (state.get("final_purchase_order") or {}).get("audit_report") or {}
+        guidance = audit_report.get("budget_guidance") or {}
+        checks = audit_report.get("checks") or []
+        if guidance:
+            rec_item = float(guidance.get("recommended_item_budget_lkr") or 0.0)
+            alloc_spend = float(guidance.get("allocated_item_spend_lkr") or spent or 0.0)
+            unalloc_cnt = int(guidance.get("unallocated_feasible_count") or 0)
+            min_unlock = float(guidance.get("min_unlock_next_budget_lkr") or alloc_spend)
+            min_all_moq = float(guidance.get("min_moq_all_deficits_budget_lkr") or rec_item)
+            full_horizon = float(guidance.get("full_horizon_budget_lkr") or alloc_spend)
+            lines = [
+                f"**PO Budget & Spend Guidance (Current Limit: LKR {budget:,.2f}):**",
+                f"- **Allocated Now:** **LKR {alloc_spend:,.2f}** across {len(items)} item(s) (vs. lean survival+MOQ spend of **LKR {rec_item:,.2f}** for those items).",
+            ]
+            if unalloc_cnt > 0:
+                lines.append(
+                    f"- **Skipped Feasible Deficits ({unalloc_cnt} SKU(s)):** Need at least **LKR {min_unlock:,.2f}** to add the cheapest skipped SKU without cutting current quantities, **LKR {min_all_moq:,.2f}** for lean survival/MOQ across all feasible deficits, or **LKR {full_horizon:,.2f}** for full-horizon coverage."
+                )
+            else:
+                lines.append("- **Coverage:** All feasible deficit SKUs are already covered in this draft PO.")
+            for c in checks:
+                if c.get("code") in ("budget_concentration", "budget_shortfall"):
+                    lines.append(f"- **[{c.get('severity', 'WARNING')}]** {c.get('message')}")
+            return "\n".join(lines)
+
     # Default comprehensive summary (budget / PO / stockouts)
     crit = [d for d in deficits if d.get("urgency") == "CRITICAL"]
     crit_names = ", ".join([f"{c['product_name']} ({c['days_left']}d left)" for c in crit[:4]])
     alloc_names = ", ".join([f"{i['product_name']} x{i['units_ordered']}" for i in items])
-    return (
-        f"**StockWise AI Live Store Summary:**\n"
-        f"- **Budget & MILP Allocation:** Allocated **LKR {spent:,.2f}** out of **LKR {budget:,.2f}** (Remaining: LKR {budget - spent:,.2f}, **0% overrun**).\n"
-        f"- **Critical Deficits ({len(crit)} SKUs):** {crit_names or 'None'}.\n"
-        f"- **Draft PO Items ({len(items)} SKUs):** {alloc_names or 'None allocated'}.\n"
-        f"- **Alerts:** {len(expiry)} expiry alerts, {len(overstock)} overstocked SKUs, and {sum(1 for p in profit if p.get('is_low_profitability'))} low-margin SKUs."
-    )
+    summary_lines = [
+        "**StockWise AI Live Store Summary:**",
+        f"- **Budget & MILP Allocation:** Allocated **LKR {spent:,.2f}** out of **LKR {budget:,.2f}** (Remaining: LKR {budget - spent:,.2f}, **0% overrun**).",
+        f"- **Critical Deficits ({len(crit)} SKUs):** {crit_names or 'None'}.",
+        f"- **Draft PO Items ({len(items)} SKUs):** {alloc_names or 'None allocated'}.",
+        f"- **Alerts:** {len(expiry)} expiry alerts, {len(overstock)} overstocked SKUs, and {sum(1 for p in profit if p.get('is_low_profitability'))} low-margin SKUs.",
+    ]
+    audit_guidance = (state.get("audit_report") or (state.get("final_purchase_order") or {}).get("audit_report") or {}).get("budget_guidance") or {}
+    if int(audit_guidance.get("unallocated_feasible_count") or 0) > 0:
+        summary_lines.append(
+            f"- **Budget Recommendation:** Lean spend for current items is **LKR {float(audit_guidance.get('recommended_item_budget_lkr') or 0):,.2f}**; **LKR {float(audit_guidance.get('min_unlock_next_budget_lkr') or 0):,.2f}** unlocks the next skipped deficit (**LKR {float(audit_guidance.get('full_horizon_budget_lkr') or 0):,.2f}** for full horizon)."
+        )
+    return "\n".join(summary_lines)
 
 
 def _safe_non_negative_int(value: Any) -> int:
@@ -556,6 +588,7 @@ MASKED SHOP DATA:
 - Allocated PO Items: {masked_summary['allocated_items']}
 - Critical & Low-Stock Deficits: {masked_summary['deficits']}
 - Unallocated Deficits (why omitted from draft PO): {masked_summary.get('unallocated_deficits', [])}
+- Budget Guidance (Lean vs Unlock/Full Horizon): {masked_summary.get('budget_guidance', {})}
 - Supplier Options (per-item stock/MOQ/lead-time): {masked_summary.get('supplier_options', [])}
 - Overstocked Items: {masked_summary['overstock']}
 - Expiry & Waste Alerts: {masked_summary['expiry_alerts']}
