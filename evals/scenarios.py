@@ -373,6 +373,7 @@ def scenario_feedback_calibration_loop() -> Dict[str, int]:
     rec = _CheckRecorder()
     inv_records, sales_records = _load_sample_data(seed_suppliers=True)
 
+    first_run_units = None
     for idx in range(2):
         tid = f"eval_cal_cycle_{idx}"
         s1 = run_restock_pipeline(
@@ -384,6 +385,8 @@ def scenario_feedback_calibration_loop() -> Dict[str, int]:
         )
         init_map = {it["sku_id"]: it["units_ordered"] for it in s1.get("initial_optimized_items", [])}
         rec.check("SKU-002" in init_map and init_map["SKU-002"] > 4, f"Expected SKU-002 in initial plan: {init_map}")
+        if first_run_units is None:
+            first_run_units = init_map["SKU-002"]
 
         reduced_target = max(4, int(round(init_map["SKU-002"] * 0.75)))
         resume_pipeline_with_approval(
@@ -423,6 +426,13 @@ def scenario_feedback_calibration_loop() -> Dict[str, int]:
     rec.check(
         note["calibrated_units"] < note["base_units"],
         f"Expected calibrated_units < base_units, got {note}",
+    )
+    opt3_sugar = next((it for it in s3.get("optimized_items", []) if it["sku_id"] == "SKU-002"), None)
+    rec.check(
+        opt3_sugar is not None
+        and opt3_sugar["units_ordered"] <= note["calibrated_units"]
+        and opt3_sugar["units_ordered"] < first_run_units,
+        f"Expected 3rd-run SKU-002 solver allocation <= calibrated {note['calibrated_units']} and < initial {first_run_units}, got {opt3_sugar}",
     )
     raw_deficit = next((d for d in s3.get("deficits", []) if d["sku_id"] == "SKU-002"), None)
     rec.check(

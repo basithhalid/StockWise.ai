@@ -4,9 +4,10 @@ SQLite catalog storage & multi-vendor quote comparator (stockwise.db).
 """
 
 import contextlib
+import json
+import math
 import os
 import sqlite3
-import json
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
@@ -406,14 +407,35 @@ def delete_merchant_rule(sku_id: str, db_path: Optional[str] = None) -> bool:
         return deleted
 
 
+def _parse_non_negative_qty(value: Any, sku_id: str) -> int:
+    """Strictly parses a non-negative integer quantity, rejecting bool, None, and non-finite values."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid units_ordered for {sku_id}: {value!r}")
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite units_ordered for {sku_id}: {value!r}")
+        return max(0, int(value))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid units_ordered for {sku_id}: {value!r}") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"Non-finite units_ordered for {sku_id}: {value!r}")
+    return max(0, int(numeric))
+
+
 def _aggregate_item_quantities(items: Optional[List[Dict[str, Any]]]) -> Dict[str, int]:
     """Sums non-negative item quantities per non-empty sku_id."""
     totals: Dict[str, int] = {}
     for item in items or []:
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid item payload: {item!r}")
         sku_id = str(item.get("sku_id") or "").strip()
         if not sku_id:
             continue
-        qty = max(0, int(item.get("units_ordered") or 0))
+        qty = _parse_non_negative_qty(item.get("units_ordered"), sku_id)
         totals[sku_id] = totals.get(sku_id, 0) + qty
     return totals
 
@@ -471,7 +493,9 @@ def list_feedback_outcomes(
     """Returns newest-first feedback outcome rows sliced up to limit_per_sku per SKU."""
     cleaned_skus: Optional[List[str]] = None
     if sku_ids is not None:
-        cleaned_skus = [str(s).strip() for s in sku_ids if str(s or "").strip()]
+        cleaned_skus = list(
+            dict.fromkeys(cleaned for s in sku_ids if (cleaned := str(s or "").strip()))
+        )
         if not cleaned_skus:
             return []
 

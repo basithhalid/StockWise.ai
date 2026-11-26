@@ -556,6 +556,11 @@ def test_closed_loop_calibration_captures_initial_snapshot_and_adjusts_third_run
     assert "SKU-002" in cal_by_sku
     assert cal_by_sku["SKU-002"]["multiplier"] < 1.0
     assert cal_by_sku["SKU-002"]["calibrated_units"] < cal_by_sku["SKU-002"]["base_units"]
+    # 3rd-run solver allocation must reflect calibrated target (< initial cycle 0 allocation)
+    opt3_by_sku = {it["sku_id"]: it for it in s3["optimized_items"]}
+    assert "SKU-002" in opt3_by_sku
+    assert opt3_by_sku["SKU-002"]["units_ordered"] <= cal_by_sku["SKU-002"]["calibrated_units"]
+    assert opt3_by_sku["SKU-002"]["units_ordered"] < base_sugar_units
     # Raw state.deficits must remain unmutated
     deficits_by_sku = {d["sku_id"]: d for d in s3["deficits"]}
     assert deficits_by_sku["SKU-002"]["units_needed"] == cal_by_sku["SKU-002"]["base_units"]

@@ -3,7 +3,38 @@ src/forecasting/calibration.py
 Pure-Python deterministic SKU demand calibration from merchant approval outcomes.
 """
 
-from typing import Any, Dict, List, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _coerce_non_negative_int(value: Any, default: Optional[int] = None) -> Optional[int]:
+    """Parses a finite non-negative integer, returning default on bool, None, or non-finite inputs."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return default
+        return max(0, int(value))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return max(0, int(numeric))
+
+
+def _coerce_finite_float(value: Any, default: float = 1.0) -> float:
+    """Parses a finite float, returning default on bool, None, or non-finite inputs."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    return numeric if math.isfinite(numeric) else default
 
 
 def compute_sku_calibration_factors(
@@ -15,13 +46,17 @@ def compute_sku_calibration_factors(
     """Computes bounded per-SKU multipliers from historical suggested vs. approved quantities."""
     grouped: Dict[str, List[Tuple[int, int]]] = {}
     for row in outcomes or []:
+        if not isinstance(row, dict):
+            continue
         sku_id = str(row.get("sku_id") or "").strip()
         if not sku_id:
             continue
-        suggested = int(row.get("suggested_qty") or 0)
-        if suggested <= 0:
+        suggested = _coerce_non_negative_int(row.get("suggested_qty"))
+        if suggested is None or suggested <= 0:
             continue
-        approved = max(0, int(row.get("approved_qty") or 0))
+        approved = _coerce_non_negative_int(row.get("approved_qty"))
+        if approved is None:
+            continue
         grouped.setdefault(sku_id, []).append((suggested, approved))
 
     factors: Dict[str, Dict[str, Any]] = {}
@@ -87,17 +122,21 @@ def apply_calibration_to_deficits(
     notes: List[Dict[str, Any]] = []
 
     for item in deficits or []:
-        item_copy = dict(item)
+        item_copy = {
+            k: dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)
+            for k, v in item.items()
+        }
         sku_id = str(item_copy.get("sku_id") or "").strip()
-        base_units = int(item_copy.get("units_needed") or 0)
+        base_units = _coerce_non_negative_int(item_copy.get("units_needed"), default=0) or 0
         factor = (factors_by_sku or {}).get(sku_id)
-        multiplier = float(factor.get("multiplier", 1.0)) if factor else 1.0
+        raw_multiplier = factor.get("multiplier") if factor and factor.get("multiplier") is not None else 1.0
+        multiplier = _coerce_finite_float(raw_multiplier, default=1.0)
 
         if base_units > 0 and multiplier != 1.0:
             calibrated_units = max(1, int(round(base_units * multiplier)))
             item_copy["units_needed"] = calibrated_units
             product_name = str(item_copy.get("product_name") or sku_id)
-            samples = int(factor.get("samples", 0))
+            samples = _coerce_non_negative_int(factor.get("samples") if factor else 0, default=0) or 0
             direction = str(factor.get("direction") or ("DECREASE" if multiplier < 1.0 else "INCREASE"))
             notes.append(
                 {

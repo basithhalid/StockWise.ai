@@ -38,7 +38,11 @@ def _run_isolated_scenario(
     orig_ckpt_env = os.environ.get("STOCKWISE_CHECKPOINT_DB_PATH")
     orig_db_path = db_mod.DB_PATH
     has_backend_db = "backend.db" in sys.modules
-    orig_backend_db_path = sys.modules["backend.db"].DB_PATH if has_backend_db else None
+    orig_backend_db_path = (
+        getattr(sys.modules["backend.db"], "DB_PATH", orig_db_path)
+        if has_backend_db
+        else orig_db_path
+    )
 
     started = time.perf_counter()
     passed = False
@@ -89,7 +93,7 @@ def _run_isolated_scenario(
                 os.environ["STOCKWISE_CHECKPOINT_DB_PATH"] = orig_ckpt_env
 
             db_mod.DB_PATH = orig_db_path
-            if "backend.db" in sys.modules and orig_backend_db_path is not None:
+            if "backend.db" in sys.modules:
                 sys.modules["backend.db"].DB_PATH = orig_backend_db_path
 
             if runner_mod is not None:

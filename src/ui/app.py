@@ -185,12 +185,13 @@ else:
             )
             st.caption(f"⚖️ **Standing Rules Applied:** {rule_chips}")
 
-        calibration_notes = state.get("calibration_notes", [])
+        calibration_notes = [n for n in (state.get("calibration_notes") or []) if isinstance(n, dict)]
         if calibration_notes:
             cal_chips = " | ".join(
-                f"{n.get('product_name') or n.get('sku_id')}: {float(n.get('multiplier', 1.0)):.2f}x "
-                f"({int(n.get('base_units', 0))} -> {int(n.get('calibrated_units', 0))} units, "
-                f"{int(n.get('samples', 0))} approvals)"
+                f"{n.get('product_name') or n.get('sku_id')}: "
+                f"{float(n.get('multiplier') if n.get('multiplier') is not None else 1.0):.2f}x "
+                f"({int(n.get('base_units') or 0)} -> {int(n.get('calibrated_units') or 0)} units, "
+                f"{int(n.get('samples') or 0)} approvals)"
                 for n in calibration_notes
             )
             st.info(f"🎯 **Demand Calibration Applied:** {cal_chips}")

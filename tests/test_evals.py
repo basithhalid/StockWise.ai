@@ -41,3 +41,33 @@ def test_golden_eval_cli_main_exits_zero(capsys):
     assert exit_code == 0
     assert "6/6" in captured.out
     assert "100.0%" in captured.out
+
+
+def test_golden_eval_cli_main_returns_one_on_failure(monkeypatch, capsys):
+    import evals.runner as eval_runner
+
+    monkeypatch.setattr(
+        eval_runner,
+        "run_golden_eval_suite",
+        lambda: {
+            "total_scenarios": 1,
+            "passed_scenarios": 0,
+            "failed_scenarios": 1,
+            "pass_rate": 0.0,
+            "scenarios": [
+                {
+                    "name": "tight_budget_moq",
+                    "passed": False,
+                    "checks_passed": 0,
+                    "checks_total": 1,
+                    "duration_ms": 1.2,
+                    "error": "simulated failure",
+                }
+            ],
+        },
+    )
+    exit_code = eval_runner.main()
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "FAIL" in captured.out
+    assert "1 failed" in captured.out

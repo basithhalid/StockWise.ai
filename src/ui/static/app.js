@@ -340,7 +340,7 @@ function renderAppliedRulesBox(appliedRules) {
 function renderCalibrationNotesBox(calibrationNotes) {
   const box = document.getElementById("calibration-notes-box");
   if (!box) return;
-  const notes = calibrationNotes || [];
+  const notes = (calibrationNotes || []).filter((n) => n && typeof n === "object");
   if (notes.length === 0) {
     box.classList.add("hidden");
     box.innerHTML = "";
