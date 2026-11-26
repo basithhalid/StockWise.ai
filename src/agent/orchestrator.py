@@ -54,6 +54,14 @@ _CSV_EXPORT_DOMAIN_PATTERN = re.compile(
     r"\b(?:inventory|sales)\b",
     re.IGNORECASE,
 )
+_CSV_EXPORT_NEGATION_PATTERN = re.compile(
+    r"\b(?:don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|never|not\s+to|avoid|skip)\b",
+    re.IGNORECASE,
+)
+_CSV_EXPORT_INFO_QUESTION_PATTERN = re.compile(
+    r"\b(?:how\s+(?:do|can|could|should|would|to)|why(?:\s+(?:do|did|would|should|can|export\w*|download\w*|generat\w*))?|what\s+(?:is|are|does|do|happens)|when\s+(?:do|did|should|can)|where\s+(?:do|can|is|are))\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_llm_text(content: Any) -> str:
@@ -528,6 +536,9 @@ def _detect_and_build_csv_export_preview(message: str, state: Dict[str, Any]) ->
     if not text:
         return None
 
+    if _CSV_EXPORT_NEGATION_PATTERN.search(text) or _CSV_EXPORT_INFO_QUESTION_PATTERN.search(text):
+        return None
+
     has_csv_target = bool(
         _CSV_EXPORT_VERB_PATTERN.search(text) and _CSV_EXPORT_TARGET_PATTERN.search(text)
     )
@@ -563,19 +574,38 @@ def _detect_and_build_csv_export_preview(message: str, state: Dict[str, Any]) ->
     inv_count = len(inv_rows)
     sales_count = len(sales_rows)
     as_of = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    inv_url = "/api/export/inventory.csv" if inv_count > 0 else None
+    sales_url = "/api/export/sales.csv" if sales_count > 0 else None
+
+    available_files = []
+    if inv_count > 0:
+        available_files.append("`inventory_live.csv`")
+    if sales_count > 0:
+        available_files.append("`sales_live.csv`")
+
+    empty_notes = []
+    if inv_count == 0:
+        empty_notes.append("Live inventory is currently empty.")
+    if sales_count == 0:
+        empty_notes.append("Live sales history is currently empty.")
+
+    files_phrase = " and ".join(available_files)
+    note_suffix = f" {' '.join(empty_notes)}" if empty_notes else ""
+    button_noun = "buttons" if len(available_files) > 1 else "button"
+
     return {
         "reply": (
-            f"Prepared live CSV exports from SQLite as of **{as_of}** "
+            f"Prepared live CSV export from SQLite as of **{as_of}** "
             f"(**{inv_count}** inventory SKU rows, **{sales_count}** sales rows). "
-            "Use the download buttons below to save `inventory_live.csv` and `sales_live.csv` "
-            "(0 bytes sent to cloud LLM)."
+            f"Use the download {button_noun} below to save {files_phrase} "
+            f"(0 bytes sent to cloud LLM).{note_suffix}"
         ),
         "csv_export": {
             "inventory_count": inv_count,
             "sales_count": sales_count,
             "as_of": as_of,
-            "inventory_url": "/api/export/inventory.csv",
-            "sales_url": "/api/export/sales.csv",
+            "inventory_url": inv_url,
+            "sales_url": sales_url,
         },
     }
 

@@ -928,6 +928,7 @@ def test_chat_csv_export_intent_triggers_zero_cloud_and_bypasses_non_export(tmp_
         "Please export my updated inventory csv and sales csv files",
         "export updated inventory.csv",
         "download latest sales csv",
+        "export my inventory and sales files",
     ):
         res = orchestrator.chat_with_stockwise_agent(
             message=prompt,
@@ -967,8 +968,69 @@ def test_chat_csv_export_intent_triggers_zero_cloud_and_bypasses_non_export(tmp_
         "How are my sales trending this week?",
         "Why did White Sugar take 96% of budget?",
         "Order PO-1 received",
+        "how do I download the PO?",
+        "How do I export sales?",
+        "Why export inventory?",
+        "Don't export inventory",
+        "show me approved orders",
+        "what is the inventory of sugar?",
     ):
         assert orchestrator._detect_and_build_csv_export_preview(non_export, {}) is None
+
+    # Partial non-empty tables: inventory only (sales empty) -> sales_url is None
+    inv_only_db = str(tmp_path / "inv_only_export.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", inv_only_db)
+    db_mod.sync_inventory_from_records(
+        [
+            {
+                "sku_id": "SKU-002",
+                "product_name": "White Sugar 1kg",
+                "category": "Staples",
+                "current_stock": 25,
+                "min_safety_stock": 25,
+                "unit_cost_lkr": 260.0,
+                "selling_price_lkr": 275.0,
+                "expiry_date": "2027-05-17",
+            }
+        ],
+        db_path=inv_only_db,
+        source="sample",
+    )
+    res_inv_only = orchestrator.chat_with_stockwise_agent(
+        message="export my inventory and sales files",
+        state={},
+        strict_offline_mode=False,
+    )
+    assert res_inv_only["privacy_mode"] == "LOCAL_CSV_EXPORT"
+    assert res_inv_only["csv_export"]["inventory_count"] == 1
+    assert res_inv_only["csv_export"]["sales_count"] == 0
+    assert res_inv_only["csv_export"]["inventory_url"] == "/api/export/inventory.csv"
+    assert res_inv_only["csv_export"]["sales_url"] is None
+    assert "inventory_live.csv" in res_inv_only["reply"]
+    assert "sales_live.csv" not in res_inv_only["reply"]
+    assert "empty" in res_inv_only["reply"].lower()
+
+    # Partial non-empty tables: sales only (inventory empty) -> inventory_url is None
+    sales_only_db = str(tmp_path / "sales_only_export.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", sales_only_db)
+    db_mod.sync_sales_from_records(
+        [{"date": "2026-11-26", "sku_id": "SKU-002", "units_sold": 6}],
+        db_path=sales_only_db,
+        source="sample",
+    )
+    res_sales_only = orchestrator.chat_with_stockwise_agent(
+        message="export my inventory and sales files",
+        state={},
+        strict_offline_mode=False,
+    )
+    assert res_sales_only["privacy_mode"] == "LOCAL_CSV_EXPORT"
+    assert res_sales_only["csv_export"]["inventory_count"] == 0
+    assert res_sales_only["csv_export"]["sales_count"] == 1
+    assert res_sales_only["csv_export"]["inventory_url"] is None
+    assert res_sales_only["csv_export"]["sales_url"] == "/api/export/sales.csv"
+    assert "sales_live.csv" in res_sales_only["reply"]
+    assert "inventory_live.csv" not in res_sales_only["reply"]
+    assert "empty" in res_sales_only["reply"].lower()
 
     # Empty tables degrade gracefully with csv_export=None
     empty_db = str(tmp_path / "empty_export.db")
