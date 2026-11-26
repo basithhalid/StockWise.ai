@@ -61,7 +61,56 @@ def compute_sales_velocity(
     grouped['daily_std'] = grouped['daily_std'].fillna(0.0).round(2)
     # Velocity = units sold / effective observed window
     grouped['daily_velocity'] = (grouped['total_units_sold'] / effective_window).round(2)
+    grouped['observed_days'] = int(effective_window)
     return grouped
+
+
+def score_demand_confidence(
+    active_days: int,
+    observed_days: int,
+    daily_velocity: float,
+    daily_std: float,
+    horizon_days: int = 7,
+) -> Dict[str, Any]:
+    """Computes deterministic demand confidence score (0-100), level, and horizon min/max band."""
+    act = max(0, int(active_days or 0))
+    obs = max(1, int(observed_days or 1))
+    vel = max(0.0, float(daily_velocity or 0.0))
+    std = max(0.0, float(daily_std or 0.0))
+    hz = max(1, int(horizon_days or 7))
+
+    if act <= 0 or vel <= 0.0:
+        return {
+            "confidence_score": 15,
+            "confidence_level": "LOW",
+            "projected_7d_range": {
+                "min": 0.0,
+                "max": round(max(std, 0.5) * hz, 1),
+            },
+        }
+
+    coverage = min(1.0, act / float(obs))
+    cv = std / vel
+    stability = 1.0 / (1.0 + cv)
+    score = max(0, min(100, int(round(100.0 * (0.45 * coverage + 0.55 * stability)))))
+
+    if act < 3:
+        score = min(score, 44)
+        level = "LOW"
+    elif score >= 75:
+        level = "HIGH"
+    elif score >= 45:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    band_min = max(0.0, round((vel - std) * hz, 1))
+    band_max = round((vel + std) * hz, 1)
+    return {
+        "confidence_score": int(score),
+        "confidence_level": level,
+        "projected_7d_range": {"min": band_min, "max": band_max},
+    }
 
 
 def classify_abc_inventory(velocity_df: pd.DataFrame) -> pd.DataFrame:
@@ -97,8 +146,16 @@ def calculate_inventory_deficits(
     velocity_df = compute_sales_velocity(sales_df, inventory_df=inventory_df)
     abc_df = classify_abc_inventory(velocity_df)
 
-    merged = pd.merge(inventory_df, abc_df[['sku_id', 'daily_velocity', 'abc_tier']], on='sku_id', how='left')
+    merged = pd.merge(
+        inventory_df,
+        abc_df[['sku_id', 'daily_velocity', 'daily_std', 'active_days', 'observed_days', 'abc_tier']],
+        on='sku_id',
+        how='left',
+    )
     merged['daily_velocity'] = merged['daily_velocity'].fillna(0.5)  # fallback minimal velocity
+    merged['daily_std'] = merged['daily_std'].fillna(0.0)
+    merged['active_days'] = merged['active_days'].fillna(0).astype(int)
+    merged['observed_days'] = merged['observed_days'].fillna(1).astype(int)
     merged['abc_tier'] = merged['abc_tier'].fillna('C')
 
     deficits = []
@@ -106,6 +163,9 @@ def calculate_inventory_deficits(
         current_stock = int(row['current_stock'])
         safety_stock = int(row['min_safety_stock'])
         velocity = float(row['daily_velocity'])
+        daily_std = float(row['daily_std'])
+        active_days = int(row['active_days'])
+        observed_days = int(row['observed_days'])
         unit_cost = float(row['unit_cost_lkr'])
 
         projected_demand = velocity * horizon_days
@@ -117,6 +177,13 @@ def calculate_inventory_deficits(
         days_left = round(current_stock / velocity, 1) if velocity > 0 else 999.0
 
         if net_needed > 0 or current_stock <= safety_stock:
+            conf = score_demand_confidence(
+                active_days=active_days,
+                observed_days=observed_days,
+                daily_velocity=velocity,
+                daily_std=daily_std,
+                horizon_days=horizon_days,
+            )
             deficits.append({
                 "sku_id": str(row['sku_id']),
                 "product_name": str(row['product_name']),
@@ -131,7 +198,10 @@ def calculate_inventory_deficits(
                 "unit_cost_lkr": float(unit_cost),
                 "estimated_cost_lkr": float(round(net_needed * unit_cost, 2)),
                 "abc_tier": str(row['abc_tier']),
-                "urgency": "CRITICAL" if current_stock == 0 or days_left <= 2 else "HIGH" if current_stock < safety_stock else "MEDIUM"
+                "urgency": "CRITICAL" if current_stock == 0 or days_left <= 2 else "HIGH" if current_stock < safety_stock else "MEDIUM",
+                "confidence_score": conf["confidence_score"],
+                "confidence_level": conf["confidence_level"],
+                "projected_7d_range": conf["projected_7d_range"],
             })
 
     # Sort by urgency and ABC tier
@@ -203,6 +273,7 @@ def analyze_demand_trends_and_market_intelligence(
 
     df['parsed_date'] = pd.to_datetime(df[date_col])
     max_date = df['parsed_date'].max()
+    observed_span = max(1, int((max_date - df['parsed_date'].min()).days) + 1)
 
     # Recent 7 days vs Previous 7 days
     w1_cutoff = max_date - pd.Timedelta(days=6)
@@ -216,8 +287,10 @@ def analyze_demand_trends_and_market_intelligence(
     stats_df = df.groupby('sku_id').agg(
         mean_daily=('units_sold', 'mean'),
         std_daily=('units_sold', 'std'),
-        max_daily=('units_sold', 'max')
+        max_daily=('units_sold', 'max'),
+        active_days=('parsed_date', 'nunique'),
     ).reset_index()
+    stats_df['std_daily'] = stats_df['std_daily'].fillna(0.0)
     stats_map = stats_df.set_index('sku_id').to_dict(orient='index')
 
     trends = []
@@ -237,10 +310,11 @@ def analyze_demand_trends_and_market_intelligence(
         else:
             wow_change_pct = 0.0
 
-        s_info = stats_map.get(sku, {"mean_daily": 0.0, "std_daily": 0.0, "max_daily": 0.0})
+        s_info = stats_map.get(sku, {"mean_daily": 0.0, "std_daily": 0.0, "max_daily": 0.0, "active_days": 0})
         mean_d = float(s_info["mean_daily"] or 0.0)
-        std_d = float(s_info["std_daily"] or 0.0)
+        std_d = float(0.0 if pd.isna(s_info["std_daily"]) else s_info["std_daily"])
         max_d = float(s_info["max_daily"] or 0.0)
+        active_days = int(s_info.get("active_days") or 0)
 
         # Trend direction
         if wow_change_pct >= 12.0:
@@ -279,6 +353,14 @@ def analyze_demand_trends_and_market_intelligence(
         else:
             insight = f"{name} demand is stable ({adj_velocity:.1f} units/day); recommended purchase: {rec_purchase_qty} units."
 
+        conf = score_demand_confidence(
+            active_days=active_days,
+            observed_days=observed_span,
+            daily_velocity=adj_velocity,
+            daily_std=std_d,
+            horizon_days=horizon_days,
+        )
+
         trends.append({
             "sku_id": sku,
             "product_name": name,
@@ -294,7 +376,10 @@ def analyze_demand_trends_and_market_intelligence(
             "unusual_spike_detected": has_spike,
             "anomaly_note": spike_note,
             "seasonal_signal": seasonal_tag,
-            "agent_insight": insight
+            "agent_insight": insight,
+            "confidence_score": conf["confidence_score"],
+            "confidence_level": conf["confidence_level"],
+            "projected_7d_range": conf["projected_7d_range"],
         })
 
     trends.sort(key=lambda x: abs(x["wow_change_pct"]), reverse=True)

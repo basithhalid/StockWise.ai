@@ -189,7 +189,7 @@ def optimize_purchasing_plan(
         if adj_max_units < eff_moq:
             continue
 
-        candidates.append({
+        cand_entry: Dict[str, Any] = {
             "sku_id": sku,
             "product_name": item["product_name"],
             "unit_price": float(best_quote["unit_price_lkr"]),
@@ -200,7 +200,14 @@ def optimize_purchasing_plan(
             "supplier_id": best_quote["supplier_id"],
             "supplier_name": best_quote["supplier_name"],
             "priority_weight": adj_weight
-        })
+        }
+        if item.get("confidence_score") is not None:
+            cand_entry["confidence_score"] = int(item["confidence_score"])
+        if item.get("confidence_level") is not None:
+            cand_entry["confidence_level"] = str(item["confidence_level"])
+        if item.get("projected_7d_range") is not None:
+            cand_entry["projected_7d_range"] = item["projected_7d_range"]
+        candidates.append(cand_entry)
 
     if not candidates:
         return {
@@ -271,7 +278,7 @@ def optimize_purchasing_plan(
             if qty_int > 0:
                 cost = float(round(qty_int * cand["unit_price"], 2))
                 total_spent += cost
-                allocated_items.append({
+                alloc_entry: Dict[str, Any] = {
                     "sku_id": str(cand["sku_id"]),
                     "product_name": str(cand["product_name"]),
                     "units_ordered": int(qty_int),
@@ -280,7 +287,11 @@ def optimize_purchasing_plan(
                     "supplier_id": str(cand["supplier_id"]),
                     "supplier_name": str(cand["supplier_name"]),
                     "moq": int(cand["moq"])
-                })
+                }
+                for conf_key in ("confidence_score", "confidence_level", "projected_7d_range"):
+                    if conf_key in cand:
+                        alloc_entry[conf_key] = cand[conf_key]
+                allocated_items.append(alloc_entry)
 
     return {
         "items": allocated_items,
