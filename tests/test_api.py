@@ -45,7 +45,7 @@ def test_api_health_and_dashboard_html():
     html_res = client.get("/")
     assert html_res.status_code == 200
     assert "StockWise AI" in html_res.text
-    assert "/static/app.js?v=9" in html_res.text
+    assert "/static/app.js?v=10" in html_res.text
     assert "calibration-notes-box" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text
 
@@ -852,6 +852,242 @@ def test_api_custom_csv_receipt_preserves_stock_and_sample_switch_reseeds():
         files={"sales_csv": ("sales.csv", sales_csv, "text/csv")},
     )
     assert no_inv_after_sample.status_code == 400
+
+
+def test_api_csv_export_404_empty_receipt_sales_and_round_trip():
+    import io
+    import pandas as pd
+
+    # 1. Fresh empty isolated DB -> both export endpoints must return 404 (and not seed sample data)
+    inv_empty_res = client.get("/api/export/inventory.csv")
+    assert inv_empty_res.status_code == 404
+    sales_empty_res = client.get("/api/export/sales.csv")
+    assert sales_empty_res.status_code == 404
+
+    # 2. Reject 0-row sales CSV cleanly with HTTP 400
+    inv_csv = (
+        "sku_id,product_name,category,current_stock,min_safety_stock,unit_cost_lkr,selling_price_lkr,expiry_date\n"
+        "SKU-001,=CMD|' /C calc'!A0,Dairy,5,20,1040.0,1200.0,2027-01-01\n"
+        "SKU-002,White Sugar 1kg,,4,18,260.0,290.0,2027-05-17\n"
+    ).encode("utf-8")
+    empty_rows_sales_csv = b"date,sku_id,units_sold\n"
+    zero_row_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_zero_rows",
+        },
+        files={
+            "inventory_csv": ("inv.csv", inv_csv, "text/csv"),
+            "sales_csv": ("sales.csv", empty_rows_sales_csv, "text/csv"),
+        },
+    )
+    assert zero_row_res.status_code == 400
+
+    # 3. Upload custom inventory (with formula cell + blank category) + custom sales CSV -> approve PO -> receive with sold_since_order=3
+    sales_csv = (
+        "date,sku_id,units_sold,revenue_lkr\n"
+        "2026-11-20,SKU-001,10,12000.0\n"
+        "2026-11-21,SKU-001,10,12000.0\n"
+        "2026-11-20,SKU-002,6,1740.0\n"
+    ).encode("utf-8")
+
+    an_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_flow",
+        },
+        files={
+            "inventory_csv": ("inv.csv", inv_csv, "text/csv"),
+            "sales_csv": ("sales.csv", sales_csv, "text/csv"),
+        },
+    )
+    assert an_res.status_code == 200
+    an_state = an_res.json()["state"]
+    assert len(an_state["inventory_records"]) == 2
+
+    dec_res = client.post(
+        "/api/decision",
+        json={"thread_id": "csv_export_flow", "approved": True},
+    )
+    assert dec_res.status_code == 200
+    po = dec_res.json()["state"]["final_purchase_order"]
+    po_id = po["po_id"]
+    assert po["status"] == "APPROVED"
+    assert len(po["items"]) >= 1
+
+    target_item = next((it for it in po["items"] if it["sku_id"] == "SKU-001"), po["items"][0])
+    target_sku = target_item["sku_id"]
+    before_stock = next(
+        int(it["current_stock"]) for it in an_state["inventory_records"] if it["sku_id"] == target_sku
+    )
+    sold_since_order = 3
+    received_qty = int(target_item["units_ordered"]) + 4
+    expected_after = max(0, before_stock - sold_since_order + received_qty)
+
+    recv_res = client.post(
+        f"/api/orders/{po_id}/receive",
+        json={
+            "items": [
+                {
+                    "sku_id": target_sku,
+                    "sold_since_order": sold_since_order,
+                    "received_qty": received_qty,
+                }
+            ]
+        },
+    )
+    assert recv_res.status_code == 200
+    recv_json = recv_res.json()
+    assert recv_json["status"] == "RECEIVED"
+    assert recv_json["sales_rows_written"] >= 1
+    receipt_date = recv_json["received_at"][:10]
+
+    # Cached state sales_records should be refreshed alongside inventory_records
+    cached_sales = api_mod._LAST_ANALYZED_STATE["csv_export_flow"]["sales_records"]
+    assert any(
+        r["date"] == receipt_date and r["sku_id"] == target_sku and int(r["units_sold"]) == 3
+        for r in cached_sales
+    )
+
+    # 4. Chat export intent -> deterministic LOCAL_CSV_EXPORT (0 cloud bytes)
+    chat_res = client.post(
+        "/api/chat",
+        json={
+            "thread_id": "csv_export_flow",
+            "message": "generate new sales and inventory csv",
+            "strict_offline_mode": False,
+        },
+    )
+    assert chat_res.status_code == 200
+    chat_json = chat_res.json()
+    assert chat_json["guardrail_triggered"] is False
+    assert chat_json["privacy_mode"] == "LOCAL_CSV_EXPORT"
+    assert "0 bytes" in chat_json["masked_prompt_preview"]
+    csv_export = chat_json.get("csv_export")
+    assert csv_export is not None
+    assert csv_export["inventory_count"] == 2
+    assert csv_export["sales_count"] == 4
+    assert csv_export["inventory_url"] == "/api/export/inventory.csv"
+    assert csv_export["sales_url"] == "/api/export/sales.csv"
+
+    # 5. Fetch exported CSVs -> verify headers, attachment, formula sanitization, updated stock & receipt sales row
+    exp_inv_res = client.get("/api/export/inventory.csv")
+    assert exp_inv_res.status_code == 200
+    assert "text/csv" in exp_inv_res.headers["content-type"]
+    assert "attachment" in exp_inv_res.headers["content-disposition"]
+    assert "inventory_live.csv" in exp_inv_res.headers["content-disposition"]
+
+    exp_sales_res = client.get("/api/export/sales.csv")
+    assert exp_sales_res.status_code == 200
+    assert "text/csv" in exp_sales_res.headers["content-type"]
+    assert "attachment" in exp_sales_res.headers["content-disposition"]
+    assert "sales_live.csv" in exp_sales_res.headers["content-disposition"]
+
+    exp_inv_df = pd.read_csv(io.StringIO(exp_inv_res.text), keep_default_na=False)
+    assert list(exp_inv_df.columns) == [
+        "sku_id",
+        "product_name",
+        "category",
+        "current_stock",
+        "min_safety_stock",
+        "unit_cost_lkr",
+        "selling_price_lkr",
+        "expiry_date",
+    ]
+    inv_by_sku = {row["sku_id"]: row for row in exp_inv_df.to_dict(orient="records")}
+    assert str(inv_by_sku["SKU-001"]["product_name"]).startswith("'")
+    assert inv_by_sku["SKU-002"]["category"] == ""
+    assert int(inv_by_sku[target_sku]["current_stock"]) == expected_after
+
+    exp_sales_df = pd.read_csv(io.StringIO(exp_sales_res.text), keep_default_na=False)
+    assert list(exp_sales_df.columns) == ["date", "sku_id", "units_sold"]
+    sales_rows = exp_sales_df.to_dict(orient="records")
+    assert len(sales_rows) == 4
+    assert any(
+        r["date"] == receipt_date and r["sku_id"] == target_sku and int(r["units_sold"]) == 3
+        for r in sales_rows
+    )
+
+    # 6. Refresh /api/analyze with use_sample_data=False and NO file uploads preserves custom SQLite sales + stock
+    refresh_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_refresh",
+        },
+    )
+    assert refresh_res.status_code == 200
+    refresh_state = refresh_res.json()["state"]
+    assert any(
+        r["date"] == receipt_date and r["sku_id"] == target_sku and int(r["units_sold"]) == 3
+        for r in refresh_state["sales_records"]
+    )
+    refresh_deficits = {d["sku_id"]: d for d in refresh_state["deficits"]}
+
+    # 7. Re-upload the two downloaded CSV bytes in a fresh thread -> matching updated stock & deficits
+    reupload_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_roundtrip",
+        },
+        files={
+            "inventory_csv": ("inventory_live.csv", exp_inv_res.content, "text/csv"),
+            "sales_csv": ("sales_live.csv", exp_sales_res.content, "text/csv"),
+        },
+    )
+    assert reupload_res.status_code == 200
+    rt_state = reupload_res.json()["state"]
+    rt_inv = {it["sku_id"]: it for it in rt_state["inventory_records"]}
+    assert int(rt_inv[target_sku]["current_stock"]) == expected_after
+    assert len(rt_state["sales_records"]) == 4
+    rt_deficits = {d["sku_id"]: d for d in rt_state["deficits"]}
+    assert rt_deficits == refresh_deficits
+
+    # 8. Switching back to use_sample_data=True re-seeds both sample inventory and sample sales cleanly
+    sample_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_sample_reset",
+        },
+    )
+    assert sample_res.status_code == 200
+    sample_state = sample_res.json()["state"]
+    assert len(sample_state["inventory_records"]) == 12
+    assert len(sample_state["sales_records"]) == 360
+
+    # After switching back to sample, use_sample_data=False without sales_csv must return 400
+    no_sales_after_sample = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "csv_export_missing_sales",
+        },
+        files={"inventory_csv": ("inv.csv", inv_csv, "text/csv")},
+    )
+    assert no_sales_after_sample.status_code == 400
+
 
 
 

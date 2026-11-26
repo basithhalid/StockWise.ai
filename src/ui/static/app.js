@@ -13,6 +13,8 @@ let receiptCardCounter = 0;
 const pendingReceiptsByCardId = new Map();
 let customInventoryNeedsSync = false;
 let hasSyncedCustomInventory = false;
+let customSalesNeedsSync = false;
+let hasSyncedCustomSales = false;
 
 function isStrictOfflineMode() {
   const el = document.getElementById("input-strict-offline");
@@ -27,6 +29,9 @@ function updatePrivacyPill(privacyMode) {
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800";
   } else if (privacyMode === "LOCAL_RECEIPT_PREVIEW") {
     pill.innerText = "Local Receipt Check (0 Cloud Bytes)";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-100 text-sky-800";
+  } else if (privacyMode === "LOCAL_CSV_EXPORT") {
+    pill.innerText = "Local CSV Export (0 Cloud Bytes)";
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-100 text-sky-800";
   } else if (privacyMode === "LOCAL_FALLBACK") {
     pill.innerText = "Local Fallback (Privacy Shield)";
@@ -94,13 +99,25 @@ document.addEventListener("DOMContentLoaded", () => {
       customInventoryNeedsSync = Boolean(invInput.files && invInput.files.length > 0);
     });
   }
+  const salesInput = document.getElementById("file-sales");
+  if (salesInput) {
+    salesInput.addEventListener("change", () => {
+      customSalesNeedsSync = Boolean(salesInput.files && salesInput.files.length > 0);
+    });
+  }
   const sampleToggle = document.getElementById("input-sample");
   if (sampleToggle) {
     sampleToggle.addEventListener("change", () => {
       if (sampleToggle.checked) {
         hasSyncedCustomInventory = false;
-      } else if (invInput) {
-        customInventoryNeedsSync = Boolean(invInput.files && invInput.files.length > 0);
+        hasSyncedCustomSales = false;
+      } else {
+        if (invInput) {
+          customInventoryNeedsSync = Boolean(invInput.files && invInput.files.length > 0);
+        }
+        if (salesInput) {
+          customSalesNeedsSync = Boolean(salesInput.files && salesInput.files.length > 0);
+        }
       }
     });
   }
@@ -188,6 +205,7 @@ async function runAnalysis() {
     formData.append("thread_id", currentThreadId);
 
     let uploadedCustomInventoryThisRun = false;
+    let uploadedCustomSalesThisRun = false;
     if (!useSample) {
       const invFile = document.getElementById("file-inventory").files[0];
       const salesFile = document.getElementById("file-sales").files[0];
@@ -195,7 +213,10 @@ async function runAnalysis() {
         formData.append("inventory_csv", invFile);
         uploadedCustomInventoryThisRun = true;
       }
-      if (salesFile) formData.append("sales_csv", salesFile);
+      if (salesFile && (customSalesNeedsSync || !hasSyncedCustomSales)) {
+        formData.append("sales_csv", salesFile);
+        uploadedCustomSalesThisRun = true;
+      }
     }
 
     const res = await fetch("/api/analyze", {
@@ -217,6 +238,12 @@ async function runAnalysis() {
       hasSyncedCustomInventory = true;
     } else if (useSample) {
       hasSyncedCustomInventory = false;
+    }
+    if (uploadedCustomSalesThisRun) {
+      customSalesNeedsSync = false;
+      hasSyncedCustomSales = true;
+    } else if (useSample) {
+      hasSyncedCustomSales = false;
     }
 
     currentState = data.state;
@@ -875,7 +902,51 @@ async function confirmOrderReceipt(cardId) {
   }
 }
 
-function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null) {
+function renderCsvExportCard(csvExport) {
+  if (!csvExport || typeof csvExport !== "object") return "";
+  const invCount = Number(csvExport.inventory_count ?? 0);
+  const salesCount = Number(csvExport.sales_count ?? 0);
+  const asOf = escapedUserText(csvExport.as_of || "");
+  const rawInvUrl = typeof csvExport.inventory_url === "string" && csvExport.inventory_url.startsWith("/") ? csvExport.inventory_url : "";
+  const rawSalesUrl = typeof csvExport.sales_url === "string" && csvExport.sales_url.startsWith("/") ? csvExport.sales_url : "";
+  const invUrl = rawInvUrl ? escapedUserText(rawInvUrl) : "";
+  const salesUrl = rawSalesUrl ? escapedUserText(rawSalesUrl) : "";
+
+  const invAction = invUrl
+    ? `<a href="${invUrl}" download="inventory_live.csv"
+         class="flex-1 py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-1.5">
+         Download inventory_live.csv
+       </a>`
+    : `<span class="flex-1 py-2 px-3 rounded-lg bg-slate-200 text-slate-500 font-semibold text-xs flex items-center justify-center cursor-not-allowed">
+         Inventory CSV Empty (Unavailable)
+       </span>`;
+
+  const salesAction = salesUrl
+    ? `<a href="${salesUrl}" download="sales_live.csv"
+         class="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-1.5">
+         Download sales_live.csv
+       </a>`
+    : `<span class="flex-1 py-2 px-3 rounded-lg bg-slate-200 text-slate-500 font-semibold text-xs flex items-center justify-center cursor-not-allowed">
+         Sales CSV Empty (Unavailable)
+       </span>`;
+
+  return `
+    <div class="mt-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-bold text-slate-900">Live CSV Export Snapshot</div>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800">0 Cloud Bytes</span>
+      </div>
+      <div class="text-[11px] text-slate-600">
+        As of: <strong>${asOf}</strong> · Inventory: <strong>${escapedUserText(String(invCount))}</strong> SKU rows · Sales: <strong>${escapedUserText(String(salesCount))}</strong> rows
+      </div>
+      <div class="flex flex-col sm:flex-row gap-2">
+        ${invAction}
+        ${salesAction}
+      </div>
+    </div>`;
+}
+
+function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null) {
   const container = document.getElementById("chat-messages");
   if (!container) return;
 
@@ -897,6 +968,7 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
       pendingReceiptsByCardId.set(cardId, pendingReceipt);
       receiptCardHtml = renderPendingReceiptCard(cardId, pendingReceipt);
     }
+    const csvExportHtml = csvExport ? renderCsvExportCard(csvExport) : "";
     wrapper.className = "flex items-start gap-3";
     wrapper.innerHTML = `
       <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
@@ -905,6 +977,7 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
       <div class="border ${borderClass} rounded-2xl rounded-tl-sm px-4 py-3 max-w-2xl leading-relaxed shadow-sm">
         <div>${formatChatMarkdown(text)}</div>
         ${receiptCardHtml}
+        ${csvExportHtml}
       </div>`;
   }
 
@@ -977,7 +1050,13 @@ async function submitChatMessage(message) {
     if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
     const data = await res.json();
     const reply = data.reply || "Unable to generate response.";
-    appendChatBubble("assistant", reply, Boolean(data.guardrail_triggered), data.pending_receipt || null);
+    appendChatBubble(
+      "assistant",
+      reply,
+      Boolean(data.guardrail_triggered),
+      data.pending_receipt || null,
+      data.csv_export || null
+    );
     chatHistory.push({ role: "assistant", content: reply });
     updatePrivacyPill(data.privacy_mode);
     const previewEl = document.getElementById("masked-preview-text");

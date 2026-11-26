@@ -26,6 +26,10 @@ from src.backend.db import (
     sync_inventory_from_records,
     get_inventory_source,
     list_inventory_items,
+    ensure_sales_seeded,
+    sync_sales_from_records,
+    get_sales_source,
+    list_sales_records,
     list_purchase_orders,
     receive_purchase_order,
     OrderConflictError,
@@ -52,14 +56,41 @@ def _format_confidence_label(row: dict) -> str:
     return conf_lvl or "N/A"
 
 
+INVENTORY_EXPORT_COLUMNS = [
+    "sku_id",
+    "product_name",
+    "category",
+    "current_stock",
+    "min_safety_stock",
+    "unit_cost_lkr",
+    "selling_price_lkr",
+    "expiry_date",
+]
+SALES_EXPORT_COLUMNS = ["date", "sku_id", "units_sold"]
+
+
+def _build_csv_export_bytes(rows: list, columns: list) -> bytes:
+    """Serializes SQLite records into sanitized UTF-8 CSV bytes for Streamlit download buttons."""
+    df = pd.DataFrame(rows).reindex(columns=columns)
+    for col in ("category", "expiry_date"):
+        if col in df.columns:
+            df[col] = df[col].fillna("")
+    df = sanitize_csv_dataframe(df)
+    return df.to_csv(index=False).encode("utf-8")
+
+
 if "pipeline_state" not in st.session_state:
     st.session_state.pipeline_state = None
 if "po_approved" not in st.session_state:
     st.session_state.po_approved = False
 if "pending_receipt" not in st.session_state:
     st.session_state.pending_receipt = None
+if "csv_export" not in st.session_state:
+    st.session_state.csv_export = None
 if "synced_inv_signature" not in st.session_state:
     st.session_state.synced_inv_signature = None
+if "synced_sales_signature" not in st.session_state:
+    st.session_state.synced_sales_signature = None
 if "cached_sales_records" not in st.session_state:
     st.session_state.cached_sales_records = None
 if "active_run_config" not in st.session_state:
@@ -104,6 +135,7 @@ with st.sidebar:
     if st.button("✨ Create My Shopping Plan", type="primary", use_container_width=True):
         st.session_state.po_approved = False
         st.session_state.pending_receipt = None
+        st.session_state.csv_export = None
         with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
                 ensure_suppliers_seeded(str(ROOT_DIR / "data" / "sample_suppliers.json"))
@@ -122,8 +154,12 @@ with st.sidebar:
                             or not existing_inv
                         ):
                             inv_df = sanitize_csv_dataframe(pd.read_csv(uploaded_inv))
+                            if inv_df.empty:
+                                st.error("Uploaded Current Stock CSV contains no rows.")
+                                st.stop()
                             inv_records = inv_df.to_dict(orient="records")
                             sync_inventory_from_records(inv_records, source="custom")
+                            inv_records = list_inventory_items()
                             st.session_state.synced_inv_signature = file_sig
                         else:
                             inv_records = existing_inv
@@ -134,25 +170,57 @@ with st.sidebar:
                         else:
                             st.error("Please upload your Current Stock CSV.")
                             st.stop()
+
+                    if uploaded_sales is not None:
+                        sales_sig = (
+                            getattr(uploaded_sales, "name", None),
+                            getattr(uploaded_sales, "size", None),
+                            getattr(uploaded_sales, "file_id", None),
+                        )
+                        existing_sales = list_sales_records()
+                        if (
+                            st.session_state.get("synced_sales_signature") != sales_sig
+                            or get_sales_source() != "custom"
+                            or not existing_sales
+                        ):
+                            sales_df = sanitize_csv_dataframe(pd.read_csv(uploaded_sales))
+                            if sales_df.empty:
+                                st.error("Uploaded Past Sales CSV contains no rows.")
+                                st.stop()
+                            sales_records = sales_df.to_dict(orient="records")
+                            sync_sales_from_records(sales_records, source="custom")
+                            sales_records = list_sales_records()
+                            st.session_state.synced_sales_signature = sales_sig
+                        else:
+                            sales_records = existing_sales
+                    else:
+                        existing_sales = list_sales_records()
+                        if get_sales_source() == "custom" and existing_sales:
+                            sales_records = existing_sales
+                        else:
+                            st.error("Please upload your Past Sales CSV.")
+                            st.stop()
                 else:
                     st.session_state.synced_inv_signature = None
+                    st.session_state.synced_sales_signature = None
                     sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
-                    if get_inventory_source() == "custom" and sample_inv_path.exists():
-                        sample_inv_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
-                        sync_inventory_from_records(sample_inv_df.to_dict(orient="records"), source="sample")
+                    sample_sales_path = ROOT_DIR / "data" / "sample_sales.csv"
+                    switching_from_custom = (
+                        get_inventory_source() == "custom" or get_sales_source() == "custom"
+                    )
+                    if switching_from_custom:
+                        if sample_inv_path.exists():
+                            sample_inv_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
+                            sync_inventory_from_records(sample_inv_df.to_dict(orient="records"), source="sample")
+                        if sample_sales_path.exists():
+                            sample_sales_df = sanitize_csv_dataframe(pd.read_csv(sample_sales_path))
+                            sync_sales_from_records(sample_sales_df.to_dict(orient="records"), source="sample")
                     else:
                         ensure_inventory_seeded(str(sample_inv_path))
+                        ensure_sales_seeded(str(sample_sales_path))
                     inv_records = list_inventory_items()
+                    sales_records = list_sales_records()
 
-                if uploaded_sales is not None:
-                    sales_df = sanitize_csv_dataframe(pd.read_csv(uploaded_sales))
-                elif use_sample_data:
-                    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
-                else:
-                    st.error("Please upload your Past Sales CSV.")
-                    st.stop()
-
-                sales_records = sales_df.to_dict(orient="records")
                 st.session_state.cached_sales_records = sales_records
                 st.session_state.active_run_config = {
                     "budget_lkr": float(budget_lkr),
@@ -404,6 +472,8 @@ else:
             st.info("🔒 **Strict Offline Mode:** All answers are generated locally on your device (0 bytes sent to cloud AI).")
         elif last_privacy_mode == "LOCAL_RECEIPT_PREVIEW":
             st.info("📦 **Local Receipt Check (0 Cloud Bytes):** Order receipt preview ran locally with 0 bytes sent to cloud AI.")
+        elif last_privacy_mode == "LOCAL_CSV_EXPORT":
+            st.info("📄 **Local CSV Export (0 Cloud Bytes):** Live CSV snapshot prepared locally with 0 bytes sent to cloud AI.")
         elif last_privacy_mode == "LOCAL_FALLBACK":
             st.info("🛡️ **Local Fallback (Privacy Shield):** Cloud AI unavailable; answered locally on your device with 0 bytes sent.")
         else:
@@ -442,6 +512,10 @@ else:
                 st.session_state.pending_receipt = res["pending_receipt"]
             elif "pending_receipt" in res and res["pending_receipt"] is None:
                 st.session_state.pending_receipt = None
+            if res.get("csv_export"):
+                st.session_state.csv_export = res["csv_export"]
+            elif "csv_export" in res and res["csv_export"] is None:
+                st.session_state.csv_export = None
             reply_text = res.get("reply", "")
             st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
@@ -451,6 +525,49 @@ else:
                 if res.get("masked_prompt_preview"):
                     with st.expander("View Masked Data Sent to AI"):
                         st.code(res["masked_prompt_preview"], language=None)
+
+        csv_export = st.session_state.get("csv_export")
+        if csv_export:
+            with st.container(border=True):
+                st.markdown("#### 📄 Live CSV Export Snapshot")
+                st.caption(
+                    f"As of: {csv_export.get('as_of') or 'N/A'} | "
+                    f"Inventory: {int(csv_export.get('inventory_count') or 0)} SKU rows | "
+                    f"Sales: {int(csv_export.get('sales_count') or 0)} rows | 0 Cloud Bytes"
+                )
+                dl_col1, dl_col2 = st.columns(2)
+                with dl_col1:
+                    if csv_export.get("inventory_url"):
+                        inv_export_rows = list_inventory_items()
+                        if inv_export_rows:
+                            st.download_button(
+                                "📥 Download inventory_live.csv",
+                                data=_build_csv_export_bytes(inv_export_rows, INVENTORY_EXPORT_COLUMNS),
+                                file_name="inventory_live.csv",
+                                mime="text/csv",
+                                use_container_width=True,
+                                key="st_dl_inventory_live_csv",
+                            )
+                        else:
+                            st.caption("Inventory CSV empty (unavailable).")
+                    else:
+                        st.caption("Inventory CSV empty (unavailable).")
+                with dl_col2:
+                    if csv_export.get("sales_url"):
+                        sales_export_rows = list_sales_records()
+                        if sales_export_rows:
+                            st.download_button(
+                                "📥 Download sales_live.csv",
+                                data=_build_csv_export_bytes(sales_export_rows, SALES_EXPORT_COLUMNS),
+                                file_name="sales_live.csv",
+                                mime="text/csv",
+                                use_container_width=True,
+                                key="st_dl_sales_live_csv",
+                            )
+                        else:
+                            st.caption("Sales CSV empty (unavailable).")
+                    else:
+                        st.caption("Sales CSV empty (unavailable).")
 
         pending_receipt = st.session_state.get("pending_receipt")
         if pending_receipt and pending_receipt.get("po_id"):
@@ -500,7 +617,10 @@ else:
                         receipt = receive_purchase_order(rcpt_po_id, adjustments=rcpt_adjustments)
                         st.session_state.pending_receipt = None
                         live_inv = list_inventory_items()
-                        cached_sales = st.session_state.get("cached_sales_records") or (
+                        live_sales = list_sales_records()
+                        if live_sales:
+                            st.session_state.cached_sales_records = live_sales
+                        cached_sales = live_sales or st.session_state.get("cached_sales_records") or (
                             st.session_state.pipeline_state.get("sales_records")
                             if isinstance(st.session_state.pipeline_state, dict)
                             else None
@@ -522,6 +642,7 @@ else:
                             st.session_state.po_approved = False
                         elif st.session_state.pipeline_state is not None:
                             st.session_state.pipeline_state["inventory_records"] = live_inv
+                            st.session_state.pipeline_state["sales_records"] = live_sales
                         st.session_state.chat_messages.append({
                             "role": "assistant",
                             "content": f"✅ Confirmed receipt of **{receipt['po_id']}** at {receipt['received_at']}. Live inventory updated.",

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 import pandas as pd
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -36,6 +36,10 @@ from src.backend.db import (
     sync_inventory_from_records,
     get_inventory_source,
     list_inventory_items,
+    ensure_sales_seeded,
+    sync_sales_from_records,
+    get_sales_source,
+    list_sales_records,
     list_purchase_orders,
     receive_purchase_order,
     OrderConflictError,
@@ -59,6 +63,42 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # Latest analyzed state cache so /api/chat responds instantaneously
 _LAST_ANALYZED_STATE: dict = {}
+
+INVENTORY_EXPORT_COLUMNS = [
+    "sku_id",
+    "product_name",
+    "category",
+    "current_stock",
+    "min_safety_stock",
+    "unit_cost_lkr",
+    "selling_price_lkr",
+    "expiry_date",
+]
+SALES_EXPORT_COLUMNS = ["date", "sku_id", "units_sold"]
+
+
+def _build_csv_streaming_response(
+    rows: List[Dict[str, Any]],
+    columns: List[str],
+    filename: str,
+    empty_detail: str,
+) -> StreamingResponse:
+    """Serializes live SQLite rows into a sanitized attachment CSV StreamingResponse."""
+    if not rows:
+        raise HTTPException(status_code=404, detail=empty_detail)
+    df = pd.DataFrame(rows).reindex(columns=columns)
+    for col in ("category", "expiry_date"):
+        if col in df.columns:
+            df[col] = df[col].fillna("")
+    df = sanitize_csv_dataframe(df)
+    buf = io.StringIO()
+    df.to_csv(buf, index=False)
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 def _ensure_seeded():
@@ -197,6 +237,28 @@ def health_check():
     }
 
 
+@app.get("/api/export/inventory.csv")
+def export_inventory_csv():
+    """Exports live SQLite inventory_items as a sanitized downloadable CSV."""
+    return _build_csv_streaming_response(
+        list_inventory_items(),
+        INVENTORY_EXPORT_COLUMNS,
+        "inventory_live.csv",
+        "No live inventory records available to export.",
+    )
+
+
+@app.get("/api/export/sales.csv")
+def export_sales_csv():
+    """Exports live SQLite sales_records as a sanitized downloadable CSV."""
+    return _build_csv_streaming_response(
+        list_sales_records(),
+        SALES_EXPORT_COLUMNS,
+        "sales_live.csv",
+        "No live sales records available to export.",
+    )
+
+
 @app.post("/api/analyze")
 async def analyze_restock(
     budget_lkr: float = Form(30000.0),
@@ -225,17 +287,41 @@ async def analyze_restock(
         )
 
     try:
+        parsed_inv_records = None
         if inventory_csv is not None and inventory_csv.filename:
             inv_bytes = await inventory_csv.read()
             try:
                 inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
-                inv_records = inv_df.to_dict(orient="records")
-                sync_inventory_from_records(inv_records, source="custom")
+                if inv_df.empty:
+                    raise ValueError("CSV contains no data rows.")
+                parsed_inv_records = inv_df.to_dict(orient="records")
             except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
+
+        parsed_sales_records = None
+        if sales_csv is not None and sales_csv.filename:
+            sales_bytes = await sales_csv.read()
+            try:
+                sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
+                if sales_df.empty:
+                    raise ValueError("CSV contains no data rows.")
+                parsed_sales_records = sales_df.to_dict(orient="records")
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid sales CSV file: {exc}")
+
+        switching_to_sample = use_sample_data and (
+            get_inventory_source() == "custom" or get_sales_source() == "custom"
+        )
+
+        if parsed_inv_records is not None:
+            try:
+                sync_inventory_from_records(parsed_inv_records, source="custom")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
+            inv_records = list_inventory_items()
         elif use_sample_data:
             sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
-            if get_inventory_source() == "custom" and sample_inv_path.exists():
+            if switching_to_sample and sample_inv_path.exists():
                 sample_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
                 sync_inventory_from_records(sample_df.to_dict(orient="records"), source="sample")
             else:
@@ -248,21 +334,31 @@ async def analyze_restock(
             else:
                 raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
 
-        if sales_csv is not None and sales_csv.filename:
-            sales_bytes = await sales_csv.read()
+        if parsed_sales_records is not None:
             try:
-                sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
-            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+                sync_sales_from_records(parsed_sales_records, source="custom")
+            except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid sales CSV file: {exc}")
+            sales_records = list_sales_records()
         elif use_sample_data:
-            sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+            sample_sales_path = ROOT_DIR / "data" / "sample_sales.csv"
+            if switching_to_sample and sample_sales_path.exists():
+                sample_sales_df = sanitize_csv_dataframe(pd.read_csv(sample_sales_path))
+                sync_sales_from_records(sample_sales_df.to_dict(orient="records"), source="sample")
+            else:
+                ensure_sales_seeded(str(sample_sales_path))
+            sales_records = list_sales_records()
         else:
-            raise HTTPException(status_code=400, detail="Please upload a sales CSV or enable sample data.")
+            existing_sales = list_sales_records()
+            if get_sales_source() == "custom" and existing_sales:
+                sales_records = existing_sales
+            else:
+                raise HTTPException(status_code=400, detail="Please upload a sales CSV or enable sample data.")
 
         state_output = run_restock_pipeline(
             budget_lkr=budget_lkr,
             inventory_records=inv_records,
-            sales_records=sales_df.to_dict(orient="records"),
+            sales_records=sales_records,
             thread_id=thread_id,
             planning_horizon_days=planning_horizon_days,
             strict_offline_mode=strict_offline_mode,
@@ -348,12 +444,13 @@ def chat_copilot_endpoint(req: ChatRequest):
     if not state_values:
         _ensure_seeded()
         ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"))
+        ensure_sales_seeded(str(ROOT_DIR / "data" / "sample_sales.csv"))
         inv_records = list_inventory_items()
-        sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+        sales_records = list_sales_records()
         state_values = run_restock_pipeline(
             budget_lkr=30000.0,
             inventory_records=inv_records,
-            sales_records=sales_df.to_dict(orient="records"),
+            sales_records=sales_records,
             thread_id=req.thread_id,
             planning_horizon_days=7,
             strict_offline_mode=req.strict_offline_mode,
@@ -397,15 +494,18 @@ def receive_order_endpoint(
         raise HTTPException(status_code=422, detail=str(exc))
 
     live_inventory = list_inventory_items()
+    live_sales = list_sales_records()
     for cached_state in _LAST_ANALYZED_STATE.values():
         if isinstance(cached_state, dict):
             cached_state["inventory_records"] = live_inventory
+            cached_state["sales_records"] = live_sales
 
     return {
         "po_id": receipt["po_id"],
         "status": receipt["status"],
         "received_at": receipt["received_at"],
         "updated_items": receipt["updated_items"],
+        "sales_rows_written": receipt["sales_rows_written"],
         "inventory_records": live_inventory,
     }
 
