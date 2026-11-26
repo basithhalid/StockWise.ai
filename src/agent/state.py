@@ -71,6 +71,7 @@ class RestockState(BaseModel):
     # 1. Inputs & Guardrail State
     budget_lkr: float = Field(default=0.0, description="Available cash budget in LKR")
     planning_horizon_days: int = Field(default=7)
+    strict_offline_mode: bool = False
     inventory_records: List[Dict[str, Any]] = Field(default_factory=list)
     sales_records: List[Dict[str, Any]] = Field(default_factory=list)
 

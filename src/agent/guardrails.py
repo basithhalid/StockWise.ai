@@ -45,3 +45,13 @@ def sanitize_merchant_input(text: str) -> Tuple[bool, str]:
     # Sanitize special command characters
     cleaned = re.sub(r"[<>{}\$]", "", cleaned)
     return True, cleaned
+
+
+def sanitize_csv_dataframe(df):
+    """Neutralizes spreadsheet formula-injection prefixes (=, +, -, @, tab, cr) in uploaded CSV string cells."""
+    cleaned_df = df.copy()
+    for col in cleaned_df.select_dtypes(include=["object", "string"]).columns:
+        cleaned_df[col] = cleaned_df[col].apply(
+            lambda v: f"'{v}" if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else v
+        )
+    return cleaned_df

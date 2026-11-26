@@ -49,7 +49,12 @@ except ImportError:
     try:
         from orchestrator import generate_tradeoff_rationale
     except ImportError:
-        def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_plan: dict) -> str:
+        def generate_tradeoff_rationale(
+            budget_lkr: float,
+            deficits: list,
+            allocation_plan: dict,
+            strict_offline_mode: bool = False,
+        ) -> str:
             spent = allocation_plan.get("total_spent_lkr", 0.0)
             return f"Restock plan optimized within LKR {budget_lkr:,.2f} budget."
 
@@ -167,7 +172,8 @@ def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
     rationale = generate_tradeoff_rationale(
         budget_lkr=state.budget_lkr,
         deficits=state.deficits,
-        allocation_plan=allocation_plan
+        allocation_plan=allocation_plan,
+        strict_offline_mode=state.strict_offline_mode,
     )
 
     # Generate draft PO document

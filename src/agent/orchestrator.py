@@ -49,10 +49,16 @@ def _get_api_key_and_model():
     return api_key, model_name
 
 
-def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_plan: dict) -> str:
+def generate_tradeoff_rationale(
+    budget_lkr: float,
+    deficits: list,
+    allocation_plan: dict,
+    strict_offline_mode: bool = False,
+) -> str:
     """
     Generates plain-language explanations of supplier choices and budget trade-offs using Gemini.
-    Falls back gracefully in <2.5s if GEMINI_API_KEY is not configured or slow.
+    Masks commercial identities and cash figures via PrivacyShield, or bypasses cloud calls
+    completely when strict_offline_mode=True.
     """
     import time
     global _GEMINI_COOLDOWN_UNTIL
@@ -75,8 +81,22 @@ def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_pl
             f"Prioritized urgent essentials ({item_summary}) and switched Anchor Milk Powder to Pettah Central because Kumara Wholesale is out of stock."
         )
 
-    if not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
+    if strict_offline_mode or not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
         return fallback_text
+
+    try:
+        from src.agent.privacy import PrivacyShield
+    except ImportError:
+        from agent.privacy import PrivacyShield
+
+    shield_state = {
+        "budget_lkr": budget_lkr,
+        "total_allocated_cost": spent,
+        "optimized_items": items,
+        "deficits": deficits,
+    }
+    masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(shield_state)
+    masked_feedback = PrivacyShield.mask_text(str(feedback), fwd_map) if feedback else "Initial Plan"
 
     def _call_llm():
         from langchain.chat_models import init_chat_model
@@ -88,13 +108,13 @@ def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_pl
             api_key=api_key,
         )
         prompt = f"""
-        Store Purchasing Budget: LKR {budget_lkr:,.2f}
-        Total Spent: LKR {spent:,.2f}
-        Identified Deficits: {len(deficits)} items
-        Allocated Items: {items}
-        Merchant Replanning Feedback Applied: {feedback or 'Initial Plan'}
+        Budget Utilization: {masked_summary['budget_utilization_pct']}
+        Identified Deficits ({len(deficits)} items): {masked_summary['deficits']}
+        Allocated Items: {masked_summary['allocated_items']}
+        Merchant Replanning Feedback Applied: {masked_feedback}
 
         Explain the replenishment choices to the store manager in 2-3 sentences:
+        - Keep item tokens (e.g. ITEM_01) and supplier tokens (e.g. SUPPLIER_A) verbatim in your reply.
         - If Merchant Replanning Feedback was provided, explicitly confirm how the updated order incorporated their request.
         - Note priority items covered and any supplier switch or budget limitations.
         """
@@ -107,7 +127,8 @@ def generate_tradeoff_rationale(budget_lkr: float, deficits: list, allocation_pl
     pool = ThreadPoolExecutor(max_workers=1)
     try:
         future = pool.submit(_call_llm)
-        return future.result(timeout=8.0)
+        raw_reply = future.result(timeout=8.0)
+        return PrivacyShield.unmask_text(raw_reply, rev_map)
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 300.0
         return fallback_text
@@ -208,20 +229,38 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
 def chat_with_stockwise_agent(
     message: str,
     state: Dict[str, Any],
-    history: Optional[List[Dict[str, str]]] = None
+    history: Optional[List[Dict[str, str]]] = None,
+    strict_offline_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Conversational AI Copilot endpoint grounded on the store's live RestockState.
-    Enforces prompt-injection guardrails first, then queries Gemini (or deterministic fallback).
+    Enforces prompt-injection guardrails first, then either executes strictly offline
+    or queries Gemini through PrivacyShield tokenization and local re-hydration.
     """
-    from src.agent.guardrails import sanitize_merchant_input
+    try:
+        from src.agent.guardrails import sanitize_merchant_input
+        from src.agent.privacy import PrivacyShield
+    except ImportError:
+        from agent.guardrails import sanitize_merchant_input
+        from agent.privacy import PrivacyShield
 
     is_safe, cleaned_or_err = sanitize_merchant_input(message)
     if not is_safe:
         return {
             "reply": f"🛡️ **Security Guardrail Triggered:** {cleaned_or_err} I cannot bypass store budget constraints or execute unauthorized system instructions.",
             "guardrail_triggered": True,
-            "mode": "Guardrail Interceptor"
+            "mode": "Guardrail Interceptor",
+            "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "PRIVACY_SHIELD_MASKED",
+            "masked_prompt_preview": "",
+        }
+
+    if strict_offline_mode:
+        return {
+            "reply": _deterministic_copilot_reply(cleaned_or_err, state),
+            "guardrail_triggered": False,
+            "mode": "Strict Offline Private Copilot",
+            "privacy_mode": "STRICT_OFFLINE",
+            "masked_prompt_preview": "[STRICT OFFLINE MODE: 0 bytes sent to cloud LLM]",
         }
 
     import time
@@ -232,56 +271,67 @@ def chat_with_stockwise_agent(
         return {
             "reply": _deterministic_copilot_reply(cleaned_or_err, state),
             "guardrail_triggered": False,
-            "mode": "Grounded Deterministic Copilot"
+            "mode": "Grounded Deterministic Copilot",
+            "privacy_mode": "STRICT_OFFLINE",
+            "masked_prompt_preview": "[LOCAL FALLBACK: 0 bytes sent to cloud LLM]",
         }
+
+    masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state)
+    masked_message = PrivacyShield.mask_text(cleaned_or_err, fwd_map)
+    history_lines = []
+    if history:
+        for h in history[-6:]:
+            role_label = "Shop Owner" if h.get("role") == "user" else "StockWise AI"
+            masked_hist = PrivacyShield.mask_text(str(h.get("content", "")), fwd_map)
+            history_lines.append(f"{role_label}: {masked_hist}")
+    history_block = "\n".join(history_lines)
+
+    context_prompt = f"""You are StockWise AI, a friendly, natural conversational retail business advisor and procurement copilot for a Sri Lankan grocery shop owner.
+Have a natural, helpful conversation with the shop owner about their demands, sales trends, stockouts, expiry discounts, pricing suggestions, supplier choices, or general business ideas.
+Use the verified masked shop metrics below whenever relevant, and never invent fake numbers. Keep item tokens (e.g. ITEM_01) and supplier tokens (e.g. SUPPLIER_A) verbatim in your reply so the local proxy can restore real names.
+
+MASKED SHOP DATA:
+- Budget Utilization: {masked_summary['budget_utilization_pct']}
+- Allocated PO Items: {masked_summary['allocated_items']}
+- Critical & Low-Stock Deficits: {masked_summary['deficits']}
+- Overstocked Items: {masked_summary['overstock']}
+- Expiry & Waste Alerts: {masked_summary['expiry_alerts']}
+- Demand Trends (7d/30d & WoW %): {masked_summary['demand_trends']}
+- Profitability & Low-Margin Report: {masked_summary['profitability']}
+
+RECENT CONVERSATION:
+{history_block}
+
+SHOP OWNER MESSAGE: {masked_message}
+"""
 
     def _call_chat_llm():
         from google import genai
 
         client = genai.Client(api_key=api_key)
-        history_lines = []
-        if history:
-            for h in history[-6:]:
-                role_label = "Shop Owner" if h.get("role") == "user" else "StockWise AI"
-                history_lines.append(f"{role_label}: {h.get('content', '')}")
-        history_block = "\n".join(history_lines)
-
-        context_prompt = f"""You are StockWise AI, a friendly, natural conversational retail business advisor and procurement copilot for a Sri Lankan grocery shop owner.
-Have a natural, helpful conversation with the shop owner about their demands, sales trends, stockouts, expiry discounts, pricing suggestions, supplier choices, or general business ideas.
-Use the verified live shop data below whenever relevant, and never invent fake numbers.
-
-LIVE SHOP DATA:
-- Budget Limit: LKR {state.get('budget_lkr', 30000):,.2f} | Allocated in Draft PO: LKR {state.get('total_allocated_cost', 0):,.2f}
-- Allocated PO Items: {state.get('optimized_items', [])}
-- Critical & Low-Stock Deficits: {state.get('deficits', [])[:8]}
-- Overstocked Items: {state.get('overstock_items', [])}
-- Expiry & Waste Alerts: {state.get('expiry_alerts', [])}
-- Demand Trends (7d/30d & WoW %): {state.get('demand_trends', [])[:8]}
-- Profitability & Low-Margin Report: {state.get('profitability_report', [])[:8]}
-
-RECENT CONVERSATION:
-{history_block}
-
-SHOP OWNER MESSAGE: {cleaned_or_err}
-"""
         res = client.models.generate_content(model=model_name, contents=context_prompt)
         return (res.text or "").strip()
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
         future = pool.submit(_call_chat_llm)
-        reply_text = future.result(timeout=8.0)
+        raw_reply = future.result(timeout=8.0)
+        reply_text = PrivacyShield.unmask_text(raw_reply, rev_map)
         return {
             "reply": reply_text,
             "guardrail_triggered": False,
-            "mode": f"Google Gemini ({model_name})"
+            "mode": f"Google Gemini ({model_name})",
+            "privacy_mode": "PRIVACY_SHIELD_MASKED",
+            "masked_prompt_preview": context_prompt,
         }
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 30.0
         return {
             "reply": _deterministic_copilot_reply(cleaned_or_err, state),
             "guardrail_triggered": False,
-            "mode": "Grounded Deterministic Fallback"
+            "mode": "Grounded Deterministic Fallback",
+            "privacy_mode": "STRICT_OFFLINE",
+            "masked_prompt_preview": context_prompt,
         }
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
