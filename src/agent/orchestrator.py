@@ -76,9 +76,15 @@ def generate_tradeoff_rationale(
             f"Allocated LKR {spent:,.2f} of LKR {budget_lkr:,.2f} (0% overrun) across: {item_summary}."
         )
     else:
+        sku1 = next((i for i in items if i.get("sku_id") == "SKU-001"), None)
+        switch_note = (
+            " and switched Anchor Milk Powder to Pettah Central because Kumara Wholesale is out of stock"
+            if sku1 and sku1.get("supplier_id") == "SUP-02"
+            else ""
+        )
         fallback_text = (
             f"Restock Plan: Allocated LKR {spent:,.2f} of available LKR {budget_lkr:,.2f} (0% overrun). "
-            f"Prioritized urgent essentials ({item_summary}) and switched Anchor Milk Powder to Pettah Central because Kumara Wholesale is out of stock."
+            f"Prioritized urgent essentials ({item_summary}){switch_note}."
         )
 
     if strict_offline_mode or not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
@@ -184,13 +190,18 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
         return "All products currently meet the >=10% profit margin threshold."
 
     if any(k in q for k in ["supplier", "vendor", "switch", "milk", "anchor", "kumara", "pettah", "sku-001"]):
-        sku1 = next((i for i in items if i["sku_id"] == "SKU-001"), None)
+        sku1 = next((i for i in items if i.get("sku_id") == "SKU-001"), None)
         if sku1:
+            if sku1.get("supplier_id") == "SUP-02":
+                return (
+                    f"For **SKU-001 ({sku1['product_name']})**, primary supplier **Kumara Wholesale Distributors (SUP-01)** "
+                    f"(LKR 1,040.00) is currently **OUT OF STOCK** (`in_stock = false`). I automatically failed over to "
+                    f"**{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit "
+                    f"(+LKR 20.00/unit, 1-day express lead time) and ordered **{sku1['units_ordered']} units**."
+                )
             return (
-                f"For **SKU-001 ({sku1['product_name']})**, primary supplier **Kumara Wholesale Distributors (SUP-01)** "
-                f"(LKR 1,040.00) is currently **OUT OF STOCK** (`in_stock = false`). I automatically failed over to "
-                f"**{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit "
-                f"(+LKR 20.00/unit, 1-day express lead time) and ordered **{sku1['units_ordered']} units**."
+                f"For **SKU-001 ({sku1['product_name']})**, the plan allocates **{sku1['units_ordered']} units** "
+                f"from **{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit."
             )
         return "We source across Kumara Wholesale Distributors (SUP-01, 2-day lead time) and Pettah Central Commercial Traders (SUP-02, 1-day express lead time), automatically failing over when a primary vendor is out of stock."
 
@@ -272,7 +283,7 @@ def chat_with_stockwise_agent(
             "reply": _deterministic_copilot_reply(cleaned_or_err, state),
             "guardrail_triggered": False,
             "mode": "Grounded Deterministic Copilot",
-            "privacy_mode": "STRICT_OFFLINE",
+            "privacy_mode": "LOCAL_FALLBACK",
             "masked_prompt_preview": "[LOCAL FALLBACK: 0 bytes sent to cloud LLM]",
         }
 
@@ -330,7 +341,7 @@ SHOP OWNER MESSAGE: {masked_message}
             "reply": _deterministic_copilot_reply(cleaned_or_err, state),
             "guardrail_triggered": False,
             "mode": "Grounded Deterministic Fallback",
-            "privacy_mode": "STRICT_OFFLINE",
+            "privacy_mode": "LOCAL_FALLBACK",
             "masked_prompt_preview": context_prompt,
         }
     finally:

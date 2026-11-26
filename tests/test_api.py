@@ -7,6 +7,7 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 from src.backend import db as db_mod
+from src.agent import runner as runner_mod
 from src.ui import api as api_mod
 from src.ui.api import app
 
@@ -15,15 +16,21 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def isolate_test_db(tmp_path, monkeypatch):
-    """Prevents API tests from mutating the workspace stockwise.db."""
+    """Prevents API tests from mutating workspace stockwise.db or stockwise_checkpoints.db."""
     test_db = str(tmp_path / "test_stockwise.db")
+    test_ckpt = str(tmp_path / "test_checkpoints.db")
     monkeypatch.setenv("STOCKWISE_DB_PATH", test_db)
+    monkeypatch.setenv("STOCKWISE_CHECKPOINT_DB_PATH", test_ckpt)
     monkeypatch.setattr(db_mod, "DB_PATH", test_db)
     if "backend.db" in sys.modules:
         monkeypatch.setattr(sys.modules["backend.db"], "DB_PATH", test_db)
+    runner_mod.reset_shared_pipeline(test_ckpt)
     api_mod._LAST_ANALYZED_STATE.clear()
     yield
     api_mod._LAST_ANALYZED_STATE.clear()
+    conn = getattr(runner_mod._SHARED_CHECKPOINTER, "conn", None)
+    if conn is not None:
+        conn.close()
 
 
 def test_api_health_and_dashboard_html():
@@ -359,6 +366,117 @@ def test_api_analyze_sanitizes_uploaded_csv_formulas():
     assert res.status_code == 200
     records = res.json()["state"]["inventory_records"]
     assert records[0]["product_name"].startswith("'")
+
+
+def test_whatsapp_parser_thousand_separator_units_and_fuzzy_supplier(tmp_path):
+    import pandas as pd
+    from src.backend.db import seed_suppliers_from_json
+    from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, _identify_supplier
+
+    db_file = str(tmp_path / "wa_complex.db")
+    seed_suppliers_from_json("data/sample_suppliers.json", db_path=db_file)
+    inv_records = pd.read_csv("data/sample_inventory.csv").to_dict(orient="records")
+
+    # Thousand-separator comma + weight/qty units + currency prefix + SKU-ID prefix
+    msg = (
+        "Kumraa Wholesle: Milk powder 400 g Rs. 1,035, "
+        "White Sugar 1 kg 265, "
+        "10 units Mysore Dhal at LKR 318"
+    )
+    parsed = parse_whatsapp_supplier_update(msg, inv_records, db_path=db_file)
+    assert parsed["supplier_id"] == "SUP-01"
+    by_sku = {u["sku_id"]: u for u in parsed["proposed_updates"]}
+    assert by_sku["SKU-001"]["new_price"] == 1035.0
+    assert by_sku["SKU-002"]["new_price"] == 265.0
+    assert by_sku["SKU-003"]["new_price"] == 318.0
+
+    # SKU-ID clause
+    sku_msg = "SUP-02: SKU-002 265"
+    parsed_sku = parse_whatsapp_supplier_update(sku_msg, inv_records, db_path=db_file)
+    assert parsed_sku["supplier_id"] == "SUP-02"
+    assert len(parsed_sku["proposed_updates"]) == 1
+    assert parsed_sku["proposed_updates"][0]["sku_id"] == "SKU-002"
+    assert parsed_sku["proposed_updates"][0]["new_price"] == 265.0
+
+    # Unknown supplier returns None from _identify_supplier and empty proposed_updates
+    suppliers = [
+        {"supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors (Colombo)"},
+        {"supplier_id": "SUP-02", "supplier_name": "Pettah Central Commercial Traders"},
+    ]
+    assert _identify_supplier("milk powder 1035, sugar 265", suppliers) is None
+    unknown_parsed = parse_whatsapp_supplier_update("Milk powder 1035, Sugar 265", inv_records, db_path=db_file)
+    assert unknown_parsed["supplier_id"] is None
+    assert unknown_parsed["proposed_updates"] == []
+
+
+def test_po_id_uniqueness_multisupplier_whatsapp_and_expiry_promo_guards(tmp_path):
+    from src.backend.po_generator import (
+        generate_purchase_order_document,
+        _build_whatsapp_supplier_messages,
+        generate_expiry_promo_whatsapp,
+    )
+    from src.backend.db import init_db, save_purchase_order, list_purchase_orders
+
+    # 1. Same-day POs with same item count must have unique po_ids and both persist
+    plan = {
+        "budget_limit_lkr": 30000.0,
+        "total_spent_lkr": 5000.0,
+        "remaining_budget_lkr": 25000.0,
+        "items": [
+            {
+                "sku_id": "SKU-001",
+                "product_name": "Anchor Milk",
+                "supplier_name": "Pettah Central",
+                "units_ordered": 2,
+                "unit_price_lkr": 1060.0,
+                "total_cost_lkr": 2120.0,
+            },
+            {
+                "sku_id": "SKU-002",
+                "product_name": "White Sugar",
+                "supplier_name": "Kumara Wholesale",
+                "units_ordered": 10,
+                "unit_price_lkr": 255.0,
+                "total_cost_lkr": 2550.0,
+            },
+        ],
+    }
+    po1 = generate_purchase_order_document(plan, "First order")
+    po2 = generate_purchase_order_document(plan, "Second order")
+    assert po1["po_id"] != po2["po_id"]
+    assert po1["po_id"].startswith("PO-")
+    assert po2["po_id"].startswith("PO-")
+
+    # 2. Multi-supplier WhatsApp message grouping
+    wa_msgs = _build_whatsapp_supplier_messages(po1["po_id"], plan["items"])
+    assert len(wa_msgs) == 2
+    by_sup = {m["supplier_name"]: m["message"] for m in wa_msgs}
+    assert "Anchor Milk" in by_sup["Pettah Central"]
+    assert "White Sugar" not in by_sup["Pettah Central"]
+    assert "2,120.00" in by_sup["Pettah Central"]
+    assert "White Sugar" in by_sup["Kumara Wholesale"]
+    assert "2,550.00" in by_sup["Kumara Wholesale"]
+
+    # 3. DB persistence + None budget/spent handling + deterministic ordering
+    db_file = str(tmp_path / "po_unique.db")
+    init_db(db_file)
+    po1["status"] = "APPROVED"
+    po2["status"] = "APPROVED"
+    po2["budget_limit_lkr"] = None
+    po2["total_spent_lkr"] = None
+    save_purchase_order(po1, db_path=db_file)
+    save_purchase_order(po2, db_path=db_file)
+    saved = list_purchase_orders(limit=10, db_path=db_file)
+    assert len(saved) == 2
+    assert saved[0]["po_id"] == po2["po_id"]
+    assert saved[1]["po_id"] == po1["po_id"]
+
+    # 4. Expiry promo guards None and <= 0 discounts
+    assert generate_expiry_promo_whatsapp([
+        {"product_name": "Item A", "days_to_expiry": 3, "recommended_discount_pct": None, "discounted_price_lkr": 100.0},
+        {"product_name": "Item B", "days_to_expiry": 3, "recommended_discount_pct": 0, "discounted_price_lkr": 100.0},
+        {"product_name": "Item C", "days_to_expiry": 3, "recommended_discount_pct": -5, "discounted_price_lkr": 100.0},
+    ]) == ""
 
 
 

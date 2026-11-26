@@ -5,6 +5,7 @@ Purchase Order generator: formats structured JSON, Markdown, and tabular outputs
 
 from typing import Dict, Any, List
 from datetime import datetime
+from uuid import uuid4
 
 
 def _build_whatsapp_supplier_messages(
@@ -37,8 +38,9 @@ def generate_purchase_order_document(
     """
     Formats the finalized purchase order into a structured document and Markdown report.
     """
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    po_id = f"PO-{datetime.now().strftime('%Y%m%d')}-{len(optimization_plan.get('items', []))}"
+    now = datetime.now()
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    po_id = f"PO-{now.strftime('%Y%m%d-%H%M%S')}-{len(optimization_plan.get('items', []))}-{uuid4().hex[:4]}"
 
     items = optimization_plan.get("items", [])
     total_spent = optimization_plan.get("total_spent_lkr", 0.0)
@@ -89,7 +91,8 @@ def generate_expiry_promo_whatsapp(expiry_alerts: List[Dict[str, Any]]) -> str:
 
     promo_items = [
         alert for alert in expiry_alerts
-        if int(alert.get("days_to_expiry", 1)) > 0 and int(alert.get("recommended_discount_pct", 0)) < 100
+        if int(alert.get("days_to_expiry") or 0) > 0
+        and 0 < int(alert.get("recommended_discount_pct") or 0) < 100
     ]
     if not promo_items:
         return ""
@@ -97,9 +100,9 @@ def generate_expiry_promo_whatsapp(expiry_alerts: List[Dict[str, Any]]) -> str:
     lines = ["Fresh Clearance Deals Today! Limited stock available:"]
     for alert in promo_items:
         name = alert.get("product_name", "Item")
-        discount_pct = int(alert.get("recommended_discount_pct", 0))
-        discounted_price = float(alert.get("discounted_price_lkr", 0.0))
-        days_left = int(alert.get("days_to_expiry", 1))
+        discount_pct = int(alert.get("recommended_discount_pct") or 0)
+        discounted_price = float(alert.get("discounted_price_lkr") or 0.0)
+        days_left = int(alert.get("days_to_expiry") or 1)
         lines.append(
             f"- {name}: {discount_pct}% OFF -> Now LKR {discounted_price:,.2f} "
             f"(valid for {days_left} day{'s' if days_left != 1 else ''})"

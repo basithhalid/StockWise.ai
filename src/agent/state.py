@@ -96,3 +96,4 @@ class RestockState(BaseModel):
     rejection_reason: Optional[str] = None
     final_purchase_order: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    logs: List[str] = Field(default_factory=list)

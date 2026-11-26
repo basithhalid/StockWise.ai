@@ -2,8 +2,29 @@
 tests/test_pipeline.py
 Tests LangGraph StateGraph execution and Human-in-the-Loop breakpoint.
 """
+import sys
+import pytest
 import pandas as pd
+from src.backend import db as db_mod
+from src.agent import runner as runner_mod
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
+
+
+@pytest.fixture(autouse=True)
+def isolate_test_db(tmp_path, monkeypatch):
+    """Prevents pipeline tests from mutating workspace stockwise.db or stockwise_checkpoints.db."""
+    test_db = str(tmp_path / "test_pipeline_stockwise.db")
+    test_ckpt = str(tmp_path / "test_pipeline_checkpoints.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", test_db)
+    monkeypatch.setenv("STOCKWISE_CHECKPOINT_DB_PATH", test_ckpt)
+    monkeypatch.setattr(db_mod, "DB_PATH", test_db)
+    if "backend.db" in sys.modules:
+        monkeypatch.setattr(sys.modules["backend.db"], "DB_PATH", test_db)
+    runner_mod.reset_shared_pipeline(test_ckpt)
+    yield
+    conn = getattr(runner_mod._SHARED_CHECKPOINTER, "conn", None)
+    if conn is not None:
+        conn.close()
 
 def test_pipeline_interrupt_and_resume():
     inv_df = pd.read_csv("data/sample_inventory.csv")
@@ -115,3 +136,41 @@ def test_sqlite_checkpointer_persists_thread_state(tmp_path):
     assert len(restored.values.get("deficits", [])) > 0
     assert restored.values.get("is_approved") is False
     conn2.close()
+
+
+def test_export_order_node_logs_persistence_failure(monkeypatch, caplog):
+    import logging
+    from src.agent import graph as agent_graph
+    from src.agent.state import RestockState
+
+    def _boom(_po):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(agent_graph, "save_purchase_order", _boom)
+    state = RestockState(
+        budget_lkr=30000.0,
+        final_purchase_order={"po_id": "PO-FAIL-001", "status": "PENDING_APPROVAL"},
+    )
+    with caplog.at_level(logging.ERROR):
+        result = agent_graph.export_order_node(state)
+
+    assert result["final_purchase_order"]["status"] == "APPROVED"
+    assert any("PO-FAIL-001" in msg for msg in result.get("logs", []))
+    assert any("PO-FAIL-001" in rec.message for rec in caplog.records)
+
+
+def test_create_checkpointer_logs_warning_and_falls_back_on_sqlite_error(monkeypatch, caplog):
+    import logging
+    import sqlite3
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.agent import runner
+
+    def _fail_connect(*args, **kwargs):
+        raise sqlite3.OperationalError("cannot open checkpoint db")
+
+    monkeypatch.setattr(runner.sqlite3, "connect", _fail_connect)
+    with caplog.at_level(logging.WARNING):
+        saver = runner._create_checkpointer("bad_path.db")
+
+    assert isinstance(saver, MemorySaver)
+    assert any("MemorySaver" in rec.message for rec in caplog.records)

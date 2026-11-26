@@ -229,8 +229,11 @@ else:
     # ---------------- TAB 2: AI CHATBOT ----------------
     with tab2:
         st.subheader("💬 Ask Your StockWise AI Assistant")
-        if strict_offline_mode:
+        last_privacy_mode = st.session_state.get("last_privacy_mode")
+        if strict_offline_mode or last_privacy_mode == "STRICT_OFFLINE":
             st.info("🔒 **Strict Offline Mode:** All answers are generated locally on your device (0 bytes sent to cloud AI).")
+        elif last_privacy_mode == "LOCAL_FALLBACK":
+            st.info("🛡️ **Local Fallback (Privacy Shield):** Cloud AI unavailable; answered locally on your device with 0 bytes sent.")
         else:
             st.info("🛡️ **Privacy Shield Active:** Real shop names and cash figures are masked before contacting the cloud AI.")
 
@@ -262,10 +265,13 @@ else:
                 history=st.session_state.chat_messages,
                 strict_offline_mode=strict_offline_mode,
             )
+            st.session_state.last_privacy_mode = res.get("privacy_mode")
             reply_text = res.get("reply", "")
             st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
                 st.markdown(reply_text)
+                if res.get("privacy_mode") == "LOCAL_FALLBACK":
+                    st.caption("🛡️ Local Fallback (Privacy Shield)")
                 if res.get("masked_prompt_preview"):
                     with st.expander("View Masked Data Sent to AI"):
                         st.code(res["masked_prompt_preview"], language=None)
@@ -340,9 +346,12 @@ else:
                 })
                 st.dataframe(prev_df, use_container_width=True, hide_index=True)
                 if st.button("✅ Confirm & Save Prices", key="st_wa_apply_btn"):
-                    saved = apply_supplier_updates(proposed)
-                    st.session_state.pop("wa_proposed_updates", None)
-                    st.success(f"Saved {saved} supplier price/stock update(s). Re-run 'Create My Shopping Plan' to recalculate.")
+                    try:
+                        saved = apply_supplier_updates(proposed)
+                        st.session_state.pop("wa_proposed_updates", None)
+                        st.success(f"Saved {saved} supplier price/stock update(s). Re-run 'Create My Shopping Plan' to recalculate.")
+                    except ValueError as exc:
+                        st.error(str(exc))
 
     # ---------------- TAB 4: EXPIRY & DISCOUNTS ----------------
     with tab4:

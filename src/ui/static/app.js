@@ -18,10 +18,12 @@ function isStrictOfflineMode() {
 function updatePrivacyPill(privacyMode) {
   const pill = document.getElementById("chat-privacy-pill");
   if (!pill) return;
-  const offline = privacyMode ? privacyMode === "STRICT_OFFLINE" : isStrictOfflineMode();
-  if (offline) {
+  if (privacyMode === "STRICT_OFFLINE" || (!privacyMode && isStrictOfflineMode())) {
     pill.innerText = "Strict Offline Mode";
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800";
+  } else if (privacyMode === "LOCAL_FALLBACK") {
+    pill.innerText = "Local Fallback (Privacy Shield)";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800";
   } else {
     pill.innerText = "Privacy Shield Active";
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800";

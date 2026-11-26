@@ -21,23 +21,27 @@ _IN_STOCK_PHRASES = ("back in stock", "in stock", "available")
 
 def _identify_supplier(
     lower_text: str, suppliers: List[Dict[str, Any]]
-) -> Dict[str, Any]:
-    """Selects the supplier that best matches tokens or ID in the WhatsApp message."""
-    best_sup = (
-        suppliers[0]
-        if suppliers
-        else {"supplier_id": "SUP-01", "supplier_name": "Kumara Wholesale Distributors"}
-    )
+) -> Optional[Dict[str, Any]]:
+    """Selects the supplier that best matches tokens, fuzzy tokens, or ID in the WhatsApp message."""
+    if not suppliers:
+        return None
+    msg_words = [w for w in re.split(r"\W+", lower_text) if len(w) >= 4]
+    best_sup: Optional[Dict[str, Any]] = None
     best_score = 0.0
     for sup in suppliers:
         sname_tokens = [w for w in re.split(r"\W+", sup["supplier_name"].lower()) if len(w) >= 4]
-        score = sum(1.0 for tok in sname_tokens if tok in lower_text)
+        score = 0.0
+        for tok in sname_tokens:
+            if tok in lower_text:
+                score += 1.0
+            elif any(SequenceMatcher(None, tok, mw).ratio() >= 0.78 for mw in msg_words):
+                score += 0.8
         if sup["supplier_id"].lower() in lower_text:
             score += 2.0
         if score > best_score:
             best_score = score
             best_sup = sup
-    return best_sup
+    return best_sup if best_score > 0.0 else None
 
 
 def _build_sku_catalog(inventory_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -60,12 +64,15 @@ def _build_sku_catalog(inventory_records: List[Dict[str, Any]]) -> List[Dict[str
 def _match_sku_in_clause(
     cl_low: str, sku_catalog: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    """Finds the best-matching SKU for a single clause via substring or fuzzy token match."""
+    """Finds the best-matching SKU for a single clause via SKU ID, substring, or fuzzy token match."""
     cl_words = [w for w in re.split(r"\W+", cl_low) if len(w) >= 3]
     matched_sku = None
     best_match_hits = 0
 
     for sku_info in sku_catalog:
+        sku_id_low = sku_info["sku_id"].lower()
+        if re.search(rf"\b{re.escape(sku_id_low)}\b", cl_low):
+            return sku_info
         hits = 0
         for pt in sku_info["tokens"]:
             if pt in cl_low or any(SequenceMatcher(None, pt, cw).ratio() >= 0.80 for cw in cl_words):
@@ -81,15 +88,24 @@ def _parse_clause_status_and_price(
     cl_low: str, old_price: float, old_in_stock: bool
 ) -> Tuple[bool, float]:
     """Determines updated availability and unit price from a single message clause."""
+    currency_matches = re.findall(r"(?<!\w)(?:rs\.?|lkr)\s*(\d+(?:\.\d+)?)\b", cl_low)
+    if currency_matches:
+        extracted_price: Optional[float] = float(currency_matches[-1])
+    else:
+        standalone_matches = re.findall(
+            r"(?<!sku-)(?<!sup-)(?<!\d\.)\b(\d+(?:\.\d+)?)\b(?!\s*(?:g|kg|ml|l|units?|packs?|pcs)\b)",
+            cl_low,
+        )
+        extracted_price = float(standalone_matches[-1]) if standalone_matches else None
+
     if any(phrase in cl_low for phrase in _OUT_OF_STOCK_PHRASES):
         new_in_stock = False
     elif any(phrase in cl_low for phrase in _IN_STOCK_PHRASES):
         new_in_stock = True
     else:
-        new_in_stock = True if re.search(r"\b\d+(?:\.\d+)?\b", cl_low) else old_in_stock
+        new_in_stock = True if extracted_price is not None else old_in_stock
 
-    price_match = re.search(r"(?:rs\.?|lkr)?\s*(\d+(?:\.\d+)?)\b", cl_low)
-    new_price = float(price_match.group(1)) if price_match else old_price
+    new_price = extracted_price if extracted_price is not None else old_price
     return new_in_stock, new_price
 
 
@@ -124,13 +140,22 @@ def parse_whatsapp_supplier_update(
         conn.close()
 
     best_sup = _identify_supplier(cleaned_text.lower(), suppliers)
+    if best_sup is None:
+        return {
+            "guardrail_blocked": False,
+            "supplier_id": None,
+            "supplier_name": None,
+            "proposed_updates": [],
+        }
+
     sup_id = best_sup["supplier_id"]
     existing_map = {
         row["sku_id"]: row for row in existing_items if row["supplier_id"] == sup_id
     }
     sku_catalog = _build_sku_catalog(inventory_records)
 
-    clauses = re.split(r"[,;\n]+", cleaned_text)
+    normalized_text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", cleaned_text)
+    clauses = re.split(r"[,;\n]+", normalized_text)
     proposed = []
     seen_skus = set()
 

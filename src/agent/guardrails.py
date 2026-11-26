@@ -52,6 +52,6 @@ def sanitize_csv_dataframe(df):
     cleaned_df = df.copy()
     for col in cleaned_df.select_dtypes(include=["object", "string"]).columns:
         cleaned_df[col] = cleaned_df[col].apply(
-            lambda v: f"'{v}" if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else v
+            lambda v: f"'{v}" if isinstance(v, str) and (v.startswith(("\t", "\r")) or v.lstrip().startswith(("=", "+", "-", "@"))) else v
         )
     return cleaned_df

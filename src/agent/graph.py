@@ -3,12 +3,15 @@ src/agent/graph.py
 LangGraph StateGraph orchestration pipeline with Human-in-the-Loop interrupts and adaptive replanning loops.
 """
 
+import logging
 import sys
 from pathlib import Path
 from typing import Literal, Dict, Any
 import pandas as pd
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------
 # Dynamic Path Resolution: Ensures imports work regardless of execution context
@@ -198,10 +201,13 @@ def export_order_node(state: RestockState) -> Dict[str, Any]:
     """
     po = dict(state.final_purchase_order or {})
     po["status"] = "APPROVED"
+    logs = list(getattr(state, "logs", None) or [])
     try:
         save_purchase_order(po)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.exception("Failed to persist purchase order %s to SQLite", po.get("po_id"))
+        logs.append(f"Warning: failed to persist purchase order {po.get('po_id') or ''} to SQLite: {exc}")
+        return {"final_purchase_order": po, "logs": logs}
     return {"final_purchase_order": po}
 
 

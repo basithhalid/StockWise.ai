@@ -26,7 +26,7 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, _SHARED_PIPELINE
+from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, get_shared_pipeline
 from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input, sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
 from src.backend.db import init_db, ensure_suppliers_seeded, list_purchase_orders
@@ -246,7 +246,7 @@ def chat_copilot_endpoint(req: ChatRequest):
     state_values = _LAST_ANALYZED_STATE.get(req.thread_id) or _LAST_ANALYZED_STATE.get("latest")
     if not state_values:
         config = {"configurable": {"thread_id": req.thread_id}}
-        snapshot = _SHARED_PIPELINE.get_state(config)
+        snapshot = get_shared_pipeline().get_state(config)
         state_values = snapshot.values if snapshot and snapshot.values else {}
 
     # If no session has run yet, bootstrap default sample state so the chatbot is immediately grounded
