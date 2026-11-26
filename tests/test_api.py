@@ -45,7 +45,7 @@ def test_api_health_and_dashboard_html():
     html_res = client.get("/")
     assert html_res.status_code == 200
     assert "StockWise AI" in html_res.text
-    assert "/static/app.js?v=11" in html_res.text
+    assert "/static/app.js?v=12" in html_res.text
     assert 'id="input-sample" type="checkbox" onchange="toggleUploaders()"' in html_res.text
     assert "calibration-notes-box" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text

@@ -355,16 +355,24 @@ function renderAuditBanner(auditReport) {
       ? "bg-amber-100 text-amber-800"
       : "bg-emerald-100 text-emerald-800";
 
+  const statusLabel =
+    status === "CRITICAL_FLAGS"
+      ? "Action Needed"
+      : status === "WARNINGS"
+      ? "Review Note"
+      : "All Clear";
+
   const checksHtml =
     checks.length === 0
-      ? `<p class="text-xs opacity-90">All deterministic budget, expiry, concentration, and confidence checks passed.</p>`
+      ? `<p class="text-xs opacity-90">Everything looks good — ready for your approval.</p>`
       : `<ul class="space-y-1 text-xs list-disc pl-4">${checks
-          .map(
-            (c) =>
-              `<li><span class="font-bold">[${escapedUserText(c.severity)}]</span> ${escapedUserText(c.message)}</li>`
-          )
+          .map((c) => {
+            const sevLabel = c.severity === "CRITICAL" ? "Important" : "Note";
+            return `<li><span class="font-bold">${escapedUserText(sevLabel)}:</span> ${escapedUserText(c.message)}</li>`;
+          })
           .join("")}</ul>`;
 
+  const fmtWholeLKR = (n) => Number(Math.round(Number(n || 0))).toLocaleString("en-US");
   const guidance = auditReport.budget_guidance || null;
   const hasBudgetWarning =
     guidance &&
@@ -373,16 +381,16 @@ function renderAuditBanner(auditReport) {
   const guidanceHtml = hasBudgetWarning
     ? `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-current/15 text-[11px]">
          <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
-           <div class="opacity-75 font-medium">Lean Current List (Safety+MOQ)</div>
-           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.recommended_item_budget_lkr || 0))}</div>
+           <div class="opacity-75 font-medium">Minimum Safe Spend</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtWholeLKR(guidance.recommended_item_budget_lkr))}</div>
          </div>
          <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
-           <div class="opacity-75 font-medium">Unlock Next / Min All MOQs</div>
-           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.min_unlock_next_budget_lkr || 0))} / LKR ${escapedUserText(fmtLKR(guidance.min_moq_all_deficits_budget_lkr || 0))}</div>
+           <div class="opacity-75 font-medium">Add 1 More / All Minimums</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtWholeLKR(guidance.min_unlock_next_budget_lkr))} / LKR ${escapedUserText(fmtWholeLKR(guidance.min_moq_all_deficits_budget_lkr))}</div>
          </div>
          <div class="bg-white/70 rounded-lg px-2.5 py-1.5">
-           <div class="opacity-75 font-medium">Full Horizon (${escapedUserText(String(Number(guidance.unallocated_feasible_count || 0)))} skipped)</div>
-           <div class="font-bold">LKR ${escapedUserText(fmtLKR(guidance.full_horizon_budget_lkr || 0))}</div>
+           <div class="opacity-75 font-medium">Full Restock (${escapedUserText(String(Number(guidance.unallocated_feasible_count || 0)))} left out)</div>
+           <div class="font-bold">LKR ${escapedUserText(fmtWholeLKR(guidance.full_horizon_budget_lkr))}</div>
          </div>
        </div>`
     : "";
@@ -390,8 +398,8 @@ function renderAuditBanner(auditReport) {
   box.className = `rounded-2xl border p-4 space-y-2 shadow-sm ${palette}`;
   box.innerHTML = `
     <div class="flex items-center justify-between gap-2">
-      <span class="text-xs font-bold uppercase tracking-wide">Pre-Approval PO Self-Audit</span>
-      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${pillStyle}">${escapedUserText(status)}</span>
+      <span class="text-xs font-bold uppercase tracking-wide">Order Check</span>
+      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${pillStyle}">${escapedUserText(statusLabel)}</span>
     </div>
     ${checksHtml}
     ${guidanceHtml}`;

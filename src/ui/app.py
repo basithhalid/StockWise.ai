@@ -336,23 +336,29 @@ else:
         audit_status = audit_report.get("status")
         audit_checks = audit_report.get("checks") or []
         if audit_status == "CRITICAL_FLAGS":
-            details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
-            st.error(f"🚨 **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+            details = "\n".join(
+                f"- **{'Important' if c.get('severity') == 'CRITICAL' else 'Note'}:** {c.get('message')}"
+                for c in audit_checks
+            )
+            st.error(f"🚨 **Order Check — Action Needed**\n{details}")
         elif audit_status == "WARNINGS":
-            details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
-            st.warning(f"⚠️ **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+            details = "\n".join(
+                f"- **{'Important' if c.get('severity') == 'CRITICAL' else 'Note'}:** {c.get('message')}"
+                for c in audit_checks
+            )
+            st.warning(f"⚠️ **Order Check — Review Note**\n{details}")
         elif audit_status == "CLEAN":
-            st.success("✅ **Pre-Approval PO Self-Audit: CLEAN** — all deterministic safety checks passed.")
+            st.success("✅ **Order Check — All Clear:** Everything looks good and ready to approve.")
         budget_guidance = audit_report.get("budget_guidance") or {}
         if budget_guidance and (
             int(budget_guidance.get("unallocated_feasible_count") or 0) > 0
             or any(c.get("code") in ("budget_concentration", "budget_shortfall") for c in audit_checks)
         ):
             st.caption(
-                f"Budget Guidance — Lean Current List: LKR {float(budget_guidance.get('recommended_item_budget_lkr') or 0):,.2f} | "
-                f"Unlock Next / Min All MOQs: LKR {float(budget_guidance.get('min_unlock_next_budget_lkr') or 0):,.2f} / "
-                f"LKR {float(budget_guidance.get('min_moq_all_deficits_budget_lkr') or 0):,.2f} | "
-                f"Full Horizon: LKR {float(budget_guidance.get('full_horizon_budget_lkr') or 0):,.2f}"
+                f"Budget Options — Minimum Safe Spend: LKR {float(budget_guidance.get('recommended_item_budget_lkr') or 0):,.0f} | "
+                f"Add 1 More / All Minimums: LKR {float(budget_guidance.get('min_unlock_next_budget_lkr') or 0):,.0f} / "
+                f"LKR {float(budget_guidance.get('min_moq_all_deficits_budget_lkr') or 0):,.0f} | "
+                f"Full Restock: LKR {float(budget_guidance.get('full_horizon_budget_lkr') or 0):,.0f}"
             )
 
         col_app, col_mod = st.columns(2)

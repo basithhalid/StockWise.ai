@@ -199,8 +199,7 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
             "severity": "CRITICAL",
             "sku_id": None,
             "message": (
-                f"PO total spend LKR {total_spent_lkr:,.2f} exceeds budget limit "
-                f"LKR {budget_limit_lkr:,.2f}."
+                f"Order total (LKR {total_spent_lkr:,.0f}) is over your LKR {budget_limit_lkr:,.0f} budget."
             ),
         })
 
@@ -228,7 +227,7 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
         if not isinstance(item, dict):
             continue
         sku_id: Optional[str] = item.get("sku_id")
-        label = str(item.get("product_name") or sku_id or "SKU")
+        label = str(item.get("product_name") or sku_id or "Item")
         item_cost = _to_float(item.get("total_cost_lkr"), 0.0)
         share = (item_cost / total_spent_lkr) if total_spent_lkr > 0 else 0.0
 
@@ -239,8 +238,7 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
                 "severity": "CRITICAL",
                 "sku_id": sku_id,
                 "message": (
-                    f"{label} ({sku_id}) has critical expiry risk "
-                    f"({days} day(s) to expiry) while included in the PO."
+                    f"{label} expires in {days} day(s) — sell or discount current stock before restocking."
                 ),
             })
 
@@ -249,33 +247,27 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
                 "code": "overstock_conflict",
                 "severity": "WARNING",
                 "sku_id": sku_id,
-                "message": f"{label} ({sku_id}) is already flagged as overstocked.",
+                "message": f"{label} already has extra stock on the shelf.",
             })
 
         if len(deficits) >= 2 and total_spent_lkr > 0 and share > 0.70:
             concentration_triggered = True
             item_lean = lean_cost_by_sku.get(str(sku_id or ""), budget_guidance["recommended_item_budget_lkr"])
-            base_msg = (
-                f"{label} consumes {share * 100:.0f}% of total PO spend "
-                f"despite {len(deficits)} deficits."
-            )
+            parts = [f"{label} uses {share * 100:.0f}% of this order while {len(deficits)} items are low."]
+            if item_lean < item_cost - 1e-6:
+                parts.append(f"Minimum needed to stay safe is LKR {item_lean:,.0f}.")
             if budget_guidance["unallocated_feasible_count"] > 0:
-                base_msg += (
-                    f" Lean survival+MOQ spend for {label} is LKR {item_lean:,.2f} "
-                    f"(vs. LKR {item_cost:,.2f} allocated); >=LKR {budget_guidance['min_unlock_next_budget_lkr']:,.2f} "
-                    f"unlocks the next skipped deficit (min LKR {budget_guidance['min_moq_all_deficits_budget_lkr']:,.2f} "
-                    f"across all MOQ floors; full horizon LKR {budget_guidance['full_horizon_budget_lkr']:,.2f})."
+                extra_needed = max(0.0, budget_guidance["min_unlock_next_budget_lkr"] - total_spent_lkr)
+                parts.append(
+                    f"Add LKR {extra_needed:,.0f} more (LKR {budget_guidance['min_unlock_next_budget_lkr']:,.0f} total) to fit another item."
                 )
             elif item_lean < item_cost - 1e-6:
-                base_msg += (
-                    f" Lean survival+MOQ spend for {label} is LKR {item_lean:,.2f} "
-                    f"(remaining LKR {item_cost - item_lean:,.2f} covers extended horizon demand)."
-                )
+                parts.append("The extra stock covers upcoming days.")
             checks.append({
                 "code": "budget_concentration",
                 "severity": "WARNING",
                 "sku_id": sku_id,
-                "message": base_msg,
+                "message": " ".join(parts),
             })
 
         confidence_level = str(item.get("confidence_level") or "").upper()
@@ -285,32 +277,24 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
                 "severity": "WARNING",
                 "sku_id": sku_id,
                 "message": (
-                    f"{label} has LOW demand confidence and accounts for "
-                    f"{share * 100:.0f}% of total PO spend."
+                    f"{label} has limited sales history yet uses {share * 100:.0f}% of this order."
                 ),
             })
 
     if not concentration_triggered and budget_guidance["unallocated_feasible_count"] > 0:
         unalloc_cnt = budget_guidance["unallocated_feasible_count"]
-        msg = f"{unalloc_cnt} feasible deficit SKU(s) omitted under the LKR {budget_limit_lkr:,.2f} budget."
+        parts = [f"{unalloc_cnt} low-stock item(s) didn't fit in your LKR {budget_limit_lkr:,.0f} budget."]
         if items:
-            msg += (
-                f" Lean survival+MOQ spend for current items is LKR {budget_guidance['recommended_item_budget_lkr']:,.2f} "
-                f"(vs. LKR {total_spent_lkr:,.2f} allocated); >=LKR {budget_guidance['min_unlock_next_budget_lkr']:,.2f} "
-                f"unlocks the next deficit (min LKR {budget_guidance['min_moq_all_deficits_budget_lkr']:,.2f} for all MOQ floors; "
-                f"full horizon LKR {budget_guidance['full_horizon_budget_lkr']:,.2f})."
-            )
+            if budget_guidance["recommended_item_budget_lkr"] < total_spent_lkr - 1e-6:
+                parts.append(f"Minimum for these items is LKR {budget_guidance['recommended_item_budget_lkr']:,.0f}.")
+            parts.append(f"Budget LKR {budget_guidance['min_unlock_next_budget_lkr']:,.0f} to add 1 more item.")
         else:
-            msg += (
-                f" Need >=LKR {budget_guidance['min_unlock_next_budget_lkr']:,.2f} to meet the cheapest SKU MOQ "
-                f"(min LKR {budget_guidance['min_moq_all_deficits_budget_lkr']:,.2f} for all MOQ floors; "
-                f"full horizon LKR {budget_guidance['full_horizon_budget_lkr']:,.2f})."
-            )
+            parts.append(f"Need at least LKR {budget_guidance['min_unlock_next_budget_lkr']:,.0f} to meet the smallest supplier order.")
         checks.append({
             "code": "budget_shortfall",
             "severity": "WARNING",
             "sku_id": None,
-            "message": msg,
+            "message": " ".join(parts),
         })
 
     for match in _RATIONALE_SPEND_PATTERN.finditer(rationale):
@@ -325,8 +309,7 @@ def audit_purchase_order(po_doc: Dict[str, Any], state_data: Dict[str, Any]) -> 
                 "severity": "WARNING",
                 "sku_id": None,
                 "message": (
-                    f"Rationale cites LKR {cited:,.2f}, which differs from "
-                    f"PO total spent LKR {total_spent_lkr:,.2f}."
+                    f"Summary mentions LKR {cited:,.0f}, while the order total is LKR {total_spent_lkr:,.0f}."
                 ),
             })
             break
