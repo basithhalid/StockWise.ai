@@ -234,6 +234,9 @@
           </div>
         </div>
 
+        <!-- Active Standing Rules Summary -->
+        <div id="applied-rules-box" class="hidden bg-indigo-50 border border-indigo-200 rounded-2xl p-4 space-y-1.5"></div>
+
         <!-- Recommended Shopping List Table -->
         <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
@@ -257,6 +260,9 @@
             </table>
           </div>
         </div>
+
+        <!-- Deterministic PO Self-Audit Banner -->
+        <div id="audit-banner-box" class="hidden rounded-2xl border p-4 space-y-2 shadow-sm"></div>
 
         <!-- Simple Approve or Change Controls -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -295,12 +301,80 @@
             <div class="space-y-2">
               <input id="input-replan-note" type="text" placeholder="e.g. Add more Mysore Dhal, reduce Wheat Flour"
                 class="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+              <label class="flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                <input id="input-save-rule" type="checkbox" class="rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
+                <span>Save as standing rule</span>
+              </label>
               <button id="btn-replan" onclick="submitDecision(false)"
                 class="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs flex items-center justify-center gap-2 transition">
                 <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
                 <span>Update My Order</span>
               </button>
             </div>
+          </div>
+        </div>
+
+        <!-- Standing Procurement Rules Card -->
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900">Standing Procurement Rules</h3>
+              <p class="text-xs text-slate-500 mt-0.5">Persistent SKU caps, supplier preferences, or blocks applied automatically to every order.</p>
+            </div>
+            <button type="button" onclick="loadMerchantRules()" class="text-xs font-semibold text-blue-600 hover:text-blue-700">Refresh</button>
+          </div>
+          <form onsubmit="saveMerchantRule(event)" class="p-4 bg-slate-50/70 border-b border-slate-100 grid grid-cols-1 md:grid-cols-6 gap-2.5 items-end text-xs">
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">SKU ID</label>
+              <input id="rule-sku-input" type="text" placeholder="e.g. SKU-002" required
+                class="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Max Order Qty</label>
+              <input id="rule-max-qty-input" type="number" min="1" placeholder="Optional"
+                class="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Preferred Supplier</label>
+              <input id="rule-pref-sup-input" type="text" placeholder="e.g. SUP-01"
+                class="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Blocked Supplier</label>
+              <input id="rule-block-sup-input" type="text" placeholder="e.g. SUP-02"
+                class="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Notes</label>
+              <input id="rule-notes-input" type="text" placeholder="Reason or shelf limit"
+                class="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600" />
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <label class="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                <input id="rule-blocked-sku" type="checkbox" class="rounded border-slate-300 text-rose-600 focus:ring-rose-500" />
+                <span>Block SKU</span>
+              </label>
+              <button type="submit" class="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition shrink-0">
+                Save Rule
+              </button>
+            </div>
+          </form>
+          <div id="rules-status-msg" class="hidden px-5 py-2 text-xs"></div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-2.5 px-4">SKU</th>
+                  <th class="py-2.5 px-4">Rule / Limits</th>
+                  <th class="py-2.5 px-4">Suppliers</th>
+                  <th class="py-2.5 px-4">Notes</th>
+                  <th class="py-2.5 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody id="merchant-rules-body" class="divide-y divide-slate-100">
+                <tr><td colspan="5" class="py-5 text-center text-slate-400">No standing rules saved yet.</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -408,6 +482,8 @@
                   <th class="py-3 px-4 text-right">Daily Sales</th>
                   <th class="py-3 px-4 text-right">Days Until Empty</th>
                   <th class="py-3 px-4 text-right">Suggested Reorder</th>
+                  <th class="py-3 px-4 text-right">7d Range</th>
+                  <th class="py-3 px-4 text-center">Confidence</th>
                   <th class="py-3 px-4 text-center">Urgency</th>
                 </tr>
               </thead>
@@ -570,6 +646,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

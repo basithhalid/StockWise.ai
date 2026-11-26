@@ -14,7 +14,7 @@ import pandas as pd
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Ensure project root and src are on sys.path
 UI_DIR = Path(__file__).resolve().parent
@@ -29,7 +29,14 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, get_shared_pipeline
 from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input, sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import init_db, ensure_suppliers_seeded, list_purchase_orders
+from src.backend.db import (
+    init_db,
+    ensure_suppliers_seeded,
+    list_purchase_orders,
+    upsert_merchant_rule,
+    list_merchant_rules,
+    delete_merchant_rule,
+)
 from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
 from src.backend.po_generator import generate_expiry_promo_whatsapp
 from src.backend.rag import SupplierRAG
@@ -61,6 +68,43 @@ class DecisionRequest(BaseModel):
     thread_id: str = "web_dashboard_session"
     approved: bool
     rejection_reason: Optional[str] = None
+    save_as_rule: bool = False
+
+
+class MerchantRuleRequest(BaseModel):
+    sku_id: str = Field(..., min_length=1)
+    max_order_qty: Optional[int] = Field(default=None, gt=0)
+    blocked_sku: bool = False
+    preferred_supplier_id: Optional[str] = None
+    blocked_supplier_id: Optional[str] = None
+    notes: Optional[str] = None
+    enabled: bool = True
+
+    @field_validator("sku_id")
+    @classmethod
+    def validate_sku_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("sku_id must not be empty.")
+        return cleaned
+
+    @field_validator("preferred_supplier_id", "blocked_supplier_id", "notes")
+    @classmethod
+    def strip_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_supplier_conflict(self) -> "MerchantRuleRequest":
+        if (
+            self.preferred_supplier_id
+            and self.blocked_supplier_id
+            and self.preferred_supplier_id == self.blocked_supplier_id
+        ):
+            raise ValueError("preferred_supplier_id and blocked_supplier_id cannot be the same supplier.")
+        return self
 
 
 class ChatRequest(BaseModel):
@@ -210,7 +254,8 @@ def process_human_decision(req: DecisionRequest):
         updated_state = resume_pipeline_with_approval(
             approved=req.approved,
             rejection_reason=req.rejection_reason,
-            thread_id=req.thread_id
+            thread_id=req.thread_id,
+            save_as_rule=req.save_as_rule,
         )
         _LAST_ANALYZED_STATE[req.thread_id] = updated_state
         _LAST_ANALYZED_STATE["latest"] = updated_state
@@ -278,6 +323,32 @@ def chat_copilot_endpoint(req: ChatRequest):
 def get_order_history():
     """Returns persisted Purchase Order history from SQLite."""
     return {"orders": list_purchase_orders()}
+
+
+@app.get("/api/rules")
+def get_merchant_rules():
+    """Returns all standing per-SKU procurement rules from SQLite."""
+    return {"rules": list_merchant_rules(enabled_only=False)}
+
+
+@app.post("/api/rules")
+def save_merchant_rule(req: MerchantRuleRequest):
+    """Creates or updates a standing per-SKU procurement rule."""
+    try:
+        saved = upsert_merchant_rule(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"rule": saved, "status": "saved"}
+
+
+@app.delete("/api/rules/{sku_id}")
+def remove_merchant_rule(sku_id: str):
+    """Deletes a standing per-SKU procurement rule by sku_id."""
+    cleaned_sku = sku_id.strip()
+    deleted = delete_merchant_rule(cleaned_sku)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Standing rule for '{cleaned_sku}' not found.")
+    return {"deleted": True, "sku_id": cleaned_sku}
 
 
 @app.post("/api/suppliers/parse")

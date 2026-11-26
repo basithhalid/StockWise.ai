@@ -85,6 +85,7 @@ document.addEventListener("DOMContentLoaded", () => {
   updatePrivacyPill();
   runAnalysis();
   loadOrderHistory();
+  loadMerchantRules();
 });
 
 function setBudget(val) {
@@ -203,7 +204,9 @@ async function submitDecision(approved) {
   hideGuardrailBanner();
 
   const noteInput = document.getElementById("input-replan-note");
+  const saveRuleInput = document.getElementById("input-save-rule");
   const reason = noteInput.value.trim();
+  const saveAsRule = Boolean(!approved && saveRuleInput && saveRuleInput.checked);
 
   if (!approved && !reason) {
     showGuardrailBanner("Tell Us What to Change", "Please write a short note in the box before clicking 'Update My Order'.");
@@ -218,6 +221,7 @@ async function submitDecision(approved) {
         thread_id: currentThreadId,
         approved: approved,
         rejection_reason: approved ? null : reason,
+        save_as_rule: saveAsRule,
       }),
     });
 
@@ -236,6 +240,10 @@ async function submitDecision(approved) {
     if (approved) {
       loadOrderHistory();
     }
+    if (saveAsRule) {
+      if (saveRuleInput) saveRuleInput.checked = false;
+      loadMerchantRules();
+    }
   } catch (err) {
     showGuardrailBanner("Connection Error", err.message);
   }
@@ -246,6 +254,85 @@ function fmtLKR(num) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+}
+
+function renderConfidenceBadge(level, score) {
+  const norm = String(level || "").toUpperCase();
+  if (!norm) return "";
+  const style =
+    norm === "HIGH"
+      ? "bg-emerald-100 text-emerald-800"
+      : norm === "MEDIUM"
+      ? "bg-amber-100 text-amber-800"
+      : "bg-rose-100 text-rose-800";
+  const pctText = score !== undefined && score !== null ? ` ${Number(score)}%` : "";
+  return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${style}">${escapedUserText(norm)}${escapedUserText(pctText)}</span>`;
+}
+
+function renderAuditBanner(auditReport) {
+  const box = document.getElementById("audit-banner-box");
+  if (!box) return;
+  if (!auditReport || !auditReport.status) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const status = String(auditReport.status);
+  const checks = auditReport.checks || [];
+  const palette =
+    status === "CRITICAL_FLAGS"
+      ? "bg-rose-50 border-rose-200 text-rose-900"
+      : status === "WARNINGS"
+      ? "bg-amber-50 border-amber-200 text-amber-900"
+      : "bg-emerald-50 border-emerald-200 text-emerald-900";
+  const pillStyle =
+    status === "CRITICAL_FLAGS"
+      ? "bg-rose-100 text-rose-800"
+      : status === "WARNINGS"
+      ? "bg-amber-100 text-amber-800"
+      : "bg-emerald-100 text-emerald-800";
+
+  const checksHtml =
+    checks.length === 0
+      ? `<p class="text-xs opacity-90">All deterministic budget, expiry, concentration, and confidence checks passed.</p>`
+      : `<ul class="space-y-1 text-xs list-disc pl-4">${checks
+          .map(
+            (c) =>
+              `<li><span class="font-bold">[${escapedUserText(c.severity)}]</span> ${escapedUserText(c.message)}</li>`
+          )
+          .join("")}</ul>`;
+
+  box.className = `rounded-2xl border p-4 space-y-2 shadow-sm ${palette}`;
+  box.innerHTML = `
+    <div class="flex items-center justify-between gap-2">
+      <span class="text-xs font-bold uppercase tracking-wide">Pre-Approval PO Self-Audit</span>
+      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${pillStyle}">${escapedUserText(status)}</span>
+    </div>
+    ${checksHtml}`;
+}
+
+function renderAppliedRulesBox(appliedRules) {
+  const box = document.getElementById("applied-rules-box");
+  if (!box) return;
+  const rules = appliedRules || [];
+  if (rules.length === 0) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="flex items-center justify-between">
+      <span class="text-xs font-bold uppercase tracking-wide text-indigo-900">Active Standing Rules Applied (${Number(rules.length)})</span>
+    </div>
+    <div class="flex flex-wrap gap-1.5">
+      ${rules
+        .map(
+          (r) =>
+            `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white border border-indigo-200 text-[11px] text-indigo-900"><strong class="font-bold">${escapedUserText(r.sku_id)}</strong>: ${escapedUserText(r.detail || r.action)}</span>`
+        )
+        .join("")}
+    </div>`;
 }
 
 function renderDashboard(state) {
@@ -259,8 +346,12 @@ function renderDashboard(state) {
   const spent = state.total_allocated_cost || 0;
   const po = state.final_purchase_order || {};
   const isApproved = state.is_approved || po.status === "APPROVED";
+  const auditReport = state.audit_report || po.audit_report || null;
+  const appliedRules = state.applied_rules || [];
 
   updateOrderStatusHeader(isApproved);
+  renderAppliedRulesBox(appliedRules);
+  renderAuditBanner(auditReport);
 
   // 1. Update 4 Summary Cards
   document.getElementById("kpi-spent").innerText = `LKR ${Number(spent).toLocaleString()}`;
@@ -323,9 +414,15 @@ function renderDashboard(state) {
         const note = isSwitch
           ? `<span class="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-amber-100 text-amber-800 font-semibold">Switched: Kumara out of stock</span>`
           : "";
+        const confPill = renderConfidenceBadge(item.confidence_level, item.confidence_score);
         return `
         <tr class="hover:bg-slate-50">
-          <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(item.product_name)}</td>
+          <td class="py-3 px-4 font-semibold text-slate-900">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span>${escapedUserText(item.product_name)}</span>
+              ${confPill}
+            </div>
+          </td>
           <td class="py-3 px-4 text-slate-600">${escapedUserText(item.supplier_name)}${note}</td>
           <td class="py-3 px-4 text-right font-bold text-slate-900">${item.units_ordered} units</td>
           <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(item.unit_price_lkr)}</td>
@@ -337,23 +434,35 @@ function renderDashboard(state) {
 
   // 3. Update Tab 3: Stock & Demand
   const defBody = document.getElementById("deficits-table-body");
-  defBody.innerHTML = deficits
-    .map((d) => {
-      const urgBadge =
-        d.urgency === "CRITICAL"
-          ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">Urgent</span>`
-          : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700">Low Stock</span>`;
-      return `
-      <tr class="hover:bg-slate-50">
-        <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(d.product_name)}</td>
-        <td class="py-3 px-4 text-right text-slate-700">${d.current_stock} units</td>
-        <td class="py-3 px-4 text-right text-slate-600">${d.daily_velocity} / day</td>
-        <td class="py-3 px-4 text-right font-bold ${d.days_left <= 2 ? "text-rose-600" : "text-slate-800"}">${d.days_left} days</td>
-        <td class="py-3 px-4 text-right font-bold text-blue-700">${d.units_needed} units</td>
-        <td class="py-3 px-4 text-center">${urgBadge}</td>
-      </tr>`;
-    })
-    .join("");
+  if (deficits.length === 0) {
+    defBody.innerHTML = `<tr><td colspan="8" class="py-6 text-center text-slate-400">No low-stock deficits detected.</td></tr>`;
+  } else {
+    defBody.innerHTML = deficits
+      .map((d) => {
+        const urgBadge =
+          d.urgency === "CRITICAL"
+            ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">Urgent</span>`
+            : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700">Low Stock</span>`;
+        const rng = d.projected_7d_range || {};
+        const rangeText =
+          rng.min !== undefined && rng.max !== undefined
+            ? `${Number(rng.min)}–${Number(rng.max)} units`
+            : "—";
+        const confBadge = renderConfidenceBadge(d.confidence_level || "N/A", d.confidence_score);
+        return `
+        <tr class="hover:bg-slate-50">
+          <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(d.product_name)}</td>
+          <td class="py-3 px-4 text-right text-slate-700">${d.current_stock} units</td>
+          <td class="py-3 px-4 text-right text-slate-600">${d.daily_velocity} / day</td>
+          <td class="py-3 px-4 text-right font-bold ${d.days_left <= 2 ? "text-rose-600" : "text-slate-800"}">${d.days_left} days</td>
+          <td class="py-3 px-4 text-right font-bold text-blue-700">${d.units_needed} units</td>
+          <td class="py-3 px-4 text-right text-slate-600">${escapedUserText(rangeText)}</td>
+          <td class="py-3 px-4 text-center">${confBadge}</td>
+          <td class="py-3 px-4 text-center">${urgBadge}</td>
+        </tr>`;
+      })
+      .join("");
+  }
 
   const demBody = document.getElementById("demand-table-body");
   demBody.innerHTML = trends
@@ -721,5 +830,127 @@ async function applySupplierWhatsApp() {
     }
   } catch (err) {
     if (statusEl) statusEl.innerText = `Error saving updates: ${err.message}`;
+  }
+}
+
+function showRulesStatus(msg, isError = false) {
+  const el = document.getElementById("rules-status-msg");
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.innerText = "";
+    return;
+  }
+  el.className = `px-5 py-2 text-xs font-semibold ${isError ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`;
+  el.innerText = msg;
+}
+
+async function loadMerchantRules() {
+  const tbody = document.getElementById("merchant-rules-body");
+  if (!tbody) return;
+  try {
+    const res = await fetch("/api/rules");
+    const data = await res.json();
+    const rules = data.rules || [];
+    if (rules.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" class="py-5 text-center text-slate-400">No standing rules saved yet.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rules
+      .map((r) => {
+        const limits = [];
+        if (r.blocked_sku) limits.push(`<span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-bold">Blocked SKU</span>`);
+        if (r.max_order_qty !== null && r.max_order_qty !== undefined) {
+          limits.push(`<span class="px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-semibold">Max ${Number(r.max_order_qty)} units</span>`);
+        }
+        const sups = [];
+        if (r.preferred_supplier_id) sups.push(`Prefer: ${escapedUserText(r.preferred_supplier_id)}`);
+        if (r.blocked_supplier_id) sups.push(`Avoid: ${escapedUserText(r.blocked_supplier_id)}`);
+        return `
+        <tr class="hover:bg-slate-50">
+          <td class="py-2.5 px-4 font-bold text-slate-900">${escapedUserText(r.sku_id)}</td>
+          <td class="py-2.5 px-4 space-x-1">${limits.length ? limits.join(" ") : '<span class="text-slate-400">—</span>'}</td>
+          <td class="py-2.5 px-4 text-slate-700">${sups.length ? sups.join(" | ") : '<span class="text-slate-400">—</span>'}</td>
+          <td class="py-2.5 px-4 text-slate-600">${r.notes ? escapedUserText(r.notes) : '<span class="text-slate-400">—</span>'}</td>
+          <td class="py-2.5 px-4 text-right">
+            <button type="button" data-sku="${escapedUserText(r.sku_id)}" onclick="removeMerchantRule(this.dataset.sku)"
+              class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[11px] transition">
+              Delete
+            </button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="py-5 text-center text-slate-400">Unable to load standing rules.</td></tr>`;
+  }
+}
+
+async function saveMerchantRule(event) {
+  event.preventDefault();
+  showRulesStatus("");
+  const sku = (document.getElementById("rule-sku-input")?.value || "").trim();
+  const maxQtyRaw = (document.getElementById("rule-max-qty-input")?.value || "").trim();
+  const prefSup = (document.getElementById("rule-pref-sup-input")?.value || "").trim();
+  const blockSup = (document.getElementById("rule-block-sup-input")?.value || "").trim();
+  const notes = (document.getElementById("rule-notes-input")?.value || "").trim();
+  const blockedSku = Boolean(document.getElementById("rule-blocked-sku")?.checked);
+
+  if (!sku) {
+    showRulesStatus("Please enter a SKU ID (e.g. SKU-002).", true);
+    return;
+  }
+
+  const payload = {
+    sku_id: sku,
+    max_order_qty: maxQtyRaw ? parseInt(maxQtyRaw, 10) : null,
+    blocked_sku: blockedSku,
+    preferred_supplier_id: prefSup || null,
+    blocked_supplier_id: blockSup || null,
+    notes: notes || null,
+    enabled: true,
+  };
+
+  try {
+    const res = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map((d) => d.msg).join("; ")
+        : data.detail || "Invalid rule.";
+      showRulesStatus(detail, true);
+      return;
+    }
+    showRulesStatus(`Saved standing rule for ${data.rule.sku_id}. Click "Create My Shopping Plan" to apply it.`);
+    document.getElementById("rule-sku-input").value = "";
+    document.getElementById("rule-max-qty-input").value = "";
+    document.getElementById("rule-pref-sup-input").value = "";
+    document.getElementById("rule-block-sup-input").value = "";
+    document.getElementById("rule-notes-input").value = "";
+    document.getElementById("rule-blocked-sku").checked = false;
+    await loadMerchantRules();
+  } catch (err) {
+    showRulesStatus(`Error saving rule: ${err.message}`, true);
+  }
+}
+
+async function removeMerchantRule(skuId) {
+  if (!skuId) return;
+  showRulesStatus("");
+  try {
+    const res = await fetch(`/api/rules/${encodeURIComponent(skuId)}`, { method: "DELETE" });
+    const data = await res.json();
+    if (!res.ok) {
+      showRulesStatus(data.detail || "Could not delete rule.", true);
+      return;
+    }
+    showRulesStatus(`Deleted standing rule for ${data.sku_id}.`);
+    await loadMerchantRules();
+  } catch (err) {
+    showRulesStatus(`Error deleting rule: ${err.message}`, true);
   }
 }

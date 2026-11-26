@@ -20,7 +20,13 @@ import json
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
 from src.agent.guardrails import sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
-from src.backend.db import ensure_suppliers_seeded, list_purchase_orders
+from src.backend.db import (
+    ensure_suppliers_seeded,
+    list_purchase_orders,
+    upsert_merchant_rule,
+    list_merchant_rules,
+    delete_merchant_rule,
+)
 from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
 from src.backend.po_generator import generate_expiry_promo_whatsapp
 
@@ -30,6 +36,15 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+def _format_confidence_label(row: dict) -> str:
+    """Formats demand confidence level and score for Streamlit table cells."""
+    conf_lvl = row.get("confidence_level")
+    conf_score = row.get("confidence_score")
+    if conf_lvl and conf_score is not None:
+        return f"{conf_lvl} ({conf_score}%)"
+    return conf_lvl or "N/A"
+
 
 if "pipeline_state" not in st.session_state:
     st.session_state.pipeline_state = None
@@ -162,15 +177,39 @@ else:
         progress_val = min(1.0, total_spent / budget_lkr) if budget_lkr > 0 else 0.0
         st.progress(progress_val, text=f"Budget Used: LKR {total_spent:,.2f} of LKR {budget_lkr:,.2f}")
 
+        applied_rules = state.get("applied_rules", [])
+        if applied_rules:
+            rule_chips = " | ".join(
+                f"{r.get('sku_id')}: {r.get('detail') or r.get('action')}"
+                for r in applied_rules
+            )
+            st.caption(f"⚖️ **Standing Rules Applied:** {rule_chips}")
+
         if allocated_items:
-            po_df = pd.DataFrame(allocated_items).rename(columns={
-                "product_name": "Product",
-                "supplier_name": "Supplier",
-                "units_ordered": "Quantity to Buy",
-                "unit_price_lkr": "Unit Price (LKR)",
-                "total_cost_lkr": "Total Cost (LKR)"
-            })
-            st.dataframe(po_df[["Product", "Supplier", "Quantity to Buy", "Unit Price (LKR)", "Total Cost (LKR)"]], use_container_width=True, hide_index=True)
+            po_rows = [
+                {
+                    "Product": item.get("product_name"),
+                    "Supplier": item.get("supplier_name"),
+                    "Confidence": _format_confidence_label(item),
+                    "Quantity to Buy": item.get("units_ordered"),
+                    "Unit Price (LKR)": item.get("unit_price_lkr"),
+                    "Total Cost (LKR)": item.get("total_cost_lkr"),
+                }
+                for item in allocated_items
+            ]
+            st.dataframe(pd.DataFrame(po_rows), use_container_width=True, hide_index=True)
+
+            audit_report = state.get("audit_report") or po_draft.get("audit_report") or {}
+            audit_status = audit_report.get("status")
+            audit_checks = audit_report.get("checks") or []
+            if audit_status == "CRITICAL_FLAGS":
+                details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
+                st.error(f"🚨 **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+            elif audit_status == "WARNINGS":
+                details = "\n".join(f"- **[{c.get('severity')}]** {c.get('message')}" for c in audit_checks)
+                st.warning(f"⚠️ **Pre-Approval PO Self-Audit: {audit_status}**\n{details}")
+            elif audit_status == "CLEAN":
+                st.success("✅ **Pre-Approval PO Self-Audit: CLEAN** — all deterministic safety checks passed.")
 
             col_app, col_mod = st.columns(2)
             with col_app:
@@ -182,12 +221,14 @@ else:
 
             with col_mod:
                 replan_note = st.text_input("Want to change something?", placeholder="e.g. Add more Dhal, reduce Flour")
+                save_as_rule = st.checkbox("Save as standing rule", key="st_save_as_rule")
                 if st.button("🔄 Update My Order", use_container_width=True):
                     if replan_note:
                         replan_state = resume_pipeline_with_approval(
                             approved=False,
                             rejection_reason=replan_note,
-                            thread_id="streamlit_user_session"
+                            thread_id="streamlit_user_session",
+                            save_as_rule=save_as_rule,
                         )
                         st.session_state.pipeline_state = replan_state
                         st.rerun()
@@ -207,6 +248,60 @@ else:
                         for wm in wa_msgs:
                             st.markdown(f"**{wm['supplier_name']}**")
                             st.code(wm["message"], language=None)
+
+        with st.expander("⚖️ Standing Merchant Rules"):
+            rules = list_merchant_rules(enabled_only=False)
+            if rules:
+                rules_df = pd.DataFrame([
+                    {
+                        "SKU": r["sku_id"],
+                        "Max Qty": r["max_order_qty"] if r["max_order_qty"] is not None else "—",
+                        "Blocked SKU": r["blocked_sku"],
+                        "Preferred Supplier": r["preferred_supplier_id"] or "—",
+                        "Blocked Supplier": r["blocked_supplier_id"] or "—",
+                        "Notes": r["notes"] or "—",
+                        "Updated": r["updated_at"],
+                    }
+                    for r in rules
+                ])
+                st.dataframe(rules_df, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No standing merchant rules configured yet.")
+
+            with st.form("st_add_rule_form"):
+                r_col1, r_col2, r_col3 = st.columns(3)
+                with r_col1:
+                    r_sku = st.text_input("SKU ID", placeholder="e.g. SKU-002")
+                    r_blocked = st.checkbox("Block SKU completely")
+                with r_col2:
+                    r_max = st.number_input("Max Order Qty (0 = no cap)", min_value=0, value=0, step=1)
+                    r_pref_sup = st.text_input("Preferred Supplier ID", placeholder="e.g. SUP-01")
+                with r_col3:
+                    r_block_sup = st.text_input("Blocked Supplier ID", placeholder="e.g. SUP-02")
+                    r_notes = st.text_input("Notes", placeholder="Optional shelf/policy note")
+
+                if st.form_submit_button("Save Standing Rule"):
+                    try:
+                        upsert_merchant_rule({
+                            "sku_id": r_sku,
+                            "max_order_qty": int(r_max) if r_max > 0 else None,
+                            "blocked_sku": r_blocked,
+                            "preferred_supplier_id": r_pref_sup or None,
+                            "blocked_supplier_id": r_block_sup or None,
+                            "notes": r_notes or None,
+                            "enabled": True,
+                        })
+                        st.success(f"Saved standing rule for {r_sku.strip()}.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+            if rules:
+                del_sku = st.selectbox("Select rule to delete", [r["sku_id"] for r in rules], key="st_del_rule_sku")
+                if st.button("🗑️ Delete Selected Rule", key="st_del_rule_btn"):
+                    if delete_merchant_rule(del_sku):
+                        st.success(f"Deleted standing rule for {del_sku}.")
+                        st.rerun()
 
         with st.expander("📜 Past Approved Orders"):
             past_orders = list_purchase_orders()
@@ -280,15 +375,25 @@ else:
     with tab3:
         st.subheader("Products Running Low")
         if deficits:
-            def_df = pd.DataFrame(deficits).rename(columns={
-                "product_name": "Product",
-                "current_stock": "In Stock Now",
-                "daily_velocity": "Daily Sales",
-                "days_left": "Days Until Empty",
-                "units_needed": "Suggested Reorder",
-                "urgency": "Urgency"
-            })
-            st.dataframe(def_df[["Product", "In Stock Now", "Daily Sales", "Days Until Empty", "Suggested Reorder", "Urgency"]], use_container_width=True, hide_index=True)
+            def_rows = []
+            for d in deficits:
+                rng = d.get("projected_7d_range") or {}
+                rng_label = (
+                    f"{rng['min']}–{rng['max']} units"
+                    if "min" in rng and "max" in rng
+                    else "—"
+                )
+                def_rows.append({
+                    "Product": d.get("product_name"),
+                    "In Stock Now": d.get("current_stock"),
+                    "Daily Sales": d.get("daily_velocity"),
+                    "Days Until Empty": d.get("days_left"),
+                    "Suggested Reorder": d.get("units_needed"),
+                    "7d Range": rng_label,
+                    "Confidence": _format_confidence_label(d),
+                    "Urgency": d.get("urgency"),
+                })
+            st.dataframe(pd.DataFrame(def_rows), use_container_width=True, hide_index=True)
 
         st.subheader("7-Day & 30-Day Customer Demand Forecast")
         if demand_trends:

@@ -45,7 +45,7 @@ def test_api_health_and_dashboard_html():
     html_res = client.get("/")
     assert html_res.status_code == 200
     assert "StockWise AI" in html_res.text
-    assert "/static/app.js?v=5" in html_res.text
+    assert "/static/app.js?v=6" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text
 
 
@@ -477,6 +477,70 @@ def test_po_id_uniqueness_multisupplier_whatsapp_and_expiry_promo_guards(tmp_pat
         {"product_name": "Item B", "days_to_expiry": 3, "recommended_discount_pct": 0, "discounted_price_lkr": 100.0},
         {"product_name": "Item C", "days_to_expiry": 3, "recommended_discount_pct": -5, "discounted_price_lkr": 100.0},
     ]) == ""
+
+
+def test_api_rules_crud_decision_save_audit_and_confidence():
+    # 1. Analyze returns confidence metrics + deterministic audit report
+    an_res = client.post(
+        "/api/analyze",
+        data={"budget_lkr": "30000", "planning_horizon_days": "7", "strict_offline_mode": "true"},
+    )
+    assert an_res.status_code == 200
+    an_json = an_res.json()
+    deficits = an_json["state"]["deficits"]
+    assert deficits and deficits[0]["confidence_level"] in ("HIGH", "MEDIUM", "LOW")
+    assert isinstance(deficits[0]["confidence_score"], int)
+    assert "projected_7d_range" in deficits[0]
+    assert "min" in deficits[0]["projected_7d_range"]
+    assert "max" in deficits[0]["projected_7d_range"]
+    audit = an_json["state"]["audit_report"]
+    assert audit["status"] in ("CLEAN", "WARNINGS", "CRITICAL_FLAGS")
+
+    # 2. Rules CRUD + 422 validation
+    assert client.get("/api/rules").json()["rules"] == []
+    assert client.post("/api/rules", json={"sku_id": "   "}).status_code == 422
+    assert client.post("/api/rules", json={"sku_id": "SKU-002", "max_order_qty": 0}).status_code == 422
+    bad_sup = client.post(
+        "/api/rules",
+        json={"sku_id": "SKU-002", "preferred_supplier_id": "SUP-01", "blocked_supplier_id": "SUP-01"},
+    )
+    assert bad_sup.status_code == 422
+
+    post_res = client.post("/api/rules", json={"sku_id": "SKU-002", "max_order_qty": 9, "notes": "Small shelf"})
+    assert post_res.status_code == 200
+    assert post_res.json()["status"] == "saved"
+    assert post_res.json()["rule"]["max_order_qty"] == 9
+    assert len(client.get("/api/rules").json()["rules"]) == 1
+
+    # 3. Analyze respects standing rule (SKU-002 capped <= 9) and records applied_rules
+    an2 = client.post(
+        "/api/analyze",
+        data={"budget_lkr": "30000", "planning_horizon_days": "7", "strict_offline_mode": "true"},
+    ).json()
+    sku2_items = [it for it in an2["state"]["optimized_items"] if it["sku_id"] == "SKU-002"]
+    assert not sku2_items or sku2_items[0]["units_ordered"] <= 9
+    assert any(r["sku_id"] == "SKU-002" for r in an2["state"].get("applied_rules", []))
+
+    # 4. Replan with save_as_rule=True persists rule in SQLite
+    dec = client.post(
+        "/api/decision",
+        json={
+            "thread_id": "web_dashboard_session",
+            "approved": False,
+            "rejection_reason": "never order White Sugar",
+            "save_as_rule": True,
+        },
+    )
+    assert dec.status_code == 200
+    rules_map = {r["sku_id"]: r for r in client.get("/api/rules").json()["rules"]}
+    assert rules_map["SKU-002"]["blocked_sku"] is True
+
+    # 5. Delete rule + 404 when absent
+    del_res = client.delete("/api/rules/SKU-002")
+    assert del_res.status_code == 200
+    assert del_res.json() == {"deleted": True, "sku_id": "SKU-002"}
+    assert client.delete("/api/rules/SKU-002").status_code == 404
+
 
 
 
