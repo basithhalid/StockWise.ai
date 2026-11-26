@@ -45,7 +45,7 @@ def test_api_health_and_dashboard_html():
     html_res = client.get("/")
     assert html_res.status_code == 200
     assert "StockWise AI" in html_res.text
-    assert "/static/app.js?v=7" in html_res.text
+    assert "/static/app.js?v=8" in html_res.text
     assert "calibration-notes-box" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text
 
@@ -544,6 +544,142 @@ def test_api_rules_crud_decision_save_audit_and_confidence():
     assert del_res.status_code == 200
     assert del_res.json() == {"deleted": True, "sku_id": "SKU-002"}
     assert client.delete("/api/rules/SKU-002").status_code == 404
+
+
+def test_api_chat_receipt_preview_confirm_and_live_inventory_refresh():
+    # 1. Analyze with sample data and approve PO
+    an_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "api_receipt_1",
+        },
+    )
+    assert an_res.status_code == 200
+    an_state = an_res.json()["state"]
+    initial_deficits = {d["sku_id"]: d for d in an_state["deficits"]}
+
+    dec_res = client.post(
+        "/api/decision",
+        json={"thread_id": "api_receipt_1", "approved": True},
+    )
+    assert dec_res.status_code == 200
+    po = dec_res.json()["state"]["final_purchase_order"]
+    po_id = po["po_id"]
+    assert po["status"] == "APPROVED"
+    assert len(po["items"]) >= 1
+
+    # 2. Chat receipt intent returns deterministic pending_receipt preview (0 cloud bytes)
+    chat_res = client.post(
+        "/api/chat",
+        json={
+            "thread_id": "api_receipt_1",
+            "message": f"Order {po_id} has received",
+            "strict_offline_mode": False,
+        },
+    )
+    assert chat_res.status_code == 200
+    chat_json = chat_res.json()
+    assert chat_json["guardrail_triggered"] is False
+    assert chat_json["privacy_mode"] == "LOCAL_RECEIPT_PREVIEW"
+    assert "0 bytes" in chat_json["masked_prompt_preview"]
+    pending = chat_json.get("pending_receipt")
+    assert pending is not None
+    assert pending["po_id"] == po_id
+    assert pending["status"] == "APPROVED"
+    assert len(pending["items"]) >= 1
+
+    target_item = pending["items"][0]
+    target_sku = target_item["sku_id"]
+    before_stock = int(target_item["current_stock"])
+    sold_since_order = 1
+    received_qty = int(target_item["units_ordered"]) + 20
+    expected_after = max(0, before_stock - sold_since_order + received_qty)
+
+    # 3. Validation errors (422) and missing PO (404)
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": target_sku, "sold_since_order": True, "received_qty": 5}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": target_sku, "sold_since_order": 0, "received_qty": False}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": target_sku, "sold_since_order": -1, "received_qty": 5}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/orders/{po_id}/receive",
+        json={"items": [{"sku_id": "   ", "sold_since_order": 0, "received_qty": 5}]},
+    ).status_code == 422
+    assert client.post("/api/orders/PO-DOES-NOT-EXIST/receive").status_code == 404
+
+    # 4. Confirm receipt with editable adjustments -> 200 & live inventory updated
+    recv_res = client.post(
+        f"/api/orders/{po_id}/receive",
+        json={
+            "items": [
+                {
+                    "sku_id": target_sku,
+                    "sold_since_order": sold_since_order,
+                    "received_qty": received_qty,
+                }
+            ]
+        },
+    )
+    assert recv_res.status_code == 200
+    recv_json = recv_res.json()
+    assert recv_json["po_id"] == po_id
+    assert recv_json["status"] == "RECEIVED"
+    assert recv_json["received_at"]
+    updated_map = {it["sku_id"]: it for it in recv_json["updated_items"]}
+    assert updated_map[target_sku]["before_stock"] == before_stock
+    assert updated_map[target_sku]["sold_since_order"] == sold_since_order
+    assert updated_map[target_sku]["received_qty"] == received_qty
+    assert updated_map[target_sku]["after_stock"] == expected_after
+    inv_map = {it["sku_id"]: it for it in recv_json["inventory_records"]}
+    assert inv_map[target_sku]["current_stock"] == expected_after
+
+    # Cached session state should also reflect live SQLite stock
+    cached_inv = {it["sku_id"]: it for it in api_mod._LAST_ANALYZED_STATE["api_receipt_1"]["inventory_records"]}
+    assert cached_inv[target_sku]["current_stock"] == expected_after
+
+    # 5. Duplicate confirm must return 409 Conflict
+    dup_res = client.post(f"/api/orders/{po_id}/receive")
+    assert dup_res.status_code == 409
+
+    # 6. GET /api/orders shows RECEIVED status & timestamp
+    orders_res = client.get("/api/orders")
+    assert orders_res.status_code == 200
+    matched_po = next(o for o in orders_res.json()["orders"] if o["po_id"] == po_id)
+    assert matched_po["status"] == "RECEIVED"
+    assert matched_po["received_at"]
+
+    # 7. Subsequent /api/analyze with use_sample_data=True reads updated SQLite stock (reduced deficit)
+    an2_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "api_receipt_2",
+        },
+    )
+    assert an2_res.status_code == 200
+    an2_state = an2_res.json()["state"]
+    an2_inv = {it["sku_id"]: it for it in an2_state["inventory_records"]}
+    assert an2_inv[target_sku]["current_stock"] == expected_after
+    an2_deficits = {d["sku_id"]: d for d in an2_state["deficits"]}
+    if target_sku in initial_deficits:
+        prev_needed = initial_deficits[target_sku]["units_needed"]
+        new_needed = an2_deficits[target_sku]["units_needed"] if target_sku in an2_deficits else 0
+        assert new_needed < prev_needed
+
 
 
 

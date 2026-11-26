@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -32,7 +32,12 @@ from src.agent.orchestrator import chat_with_stockwise_agent
 from src.backend.db import (
     init_db,
     ensure_suppliers_seeded,
+    ensure_inventory_seeded,
+    sync_inventory_from_records,
+    list_inventory_items,
     list_purchase_orders,
+    receive_purchase_order,
+    OrderConflictError,
     upsert_merchant_rule,
     list_merchant_rules,
     delete_merchant_rule,
@@ -136,6 +141,31 @@ class SupplierApplyRequest(BaseModel):
     updates: List[SupplierUpdateItem]
 
 
+class ReceiptItemAdjustment(BaseModel):
+    sku_id: str = Field(..., min_length=1)
+    sold_since_order: int = Field(default=0, ge=0)
+    received_qty: int = Field(..., ge=0)
+
+    @field_validator("sku_id")
+    @classmethod
+    def validate_sku_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("sku_id must not be empty.")
+        return cleaned
+
+    @field_validator("sold_since_order", "received_qty", mode="before")
+    @classmethod
+    def reject_bool_quantities(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Quantity must be an integer, not a boolean.")
+        return value
+
+
+class ReceiveOrderRequest(BaseModel):
+    items: Optional[List[ReceiptItemAdjustment]] = None
+
+
 @app.get("/", include_in_schema=False)
 def serve_dashboard():
     index_file = STATIC_DIR / "index.html"
@@ -198,10 +228,13 @@ async def analyze_restock(
             inv_bytes = await inventory_csv.read()
             try:
                 inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
+                inv_records = inv_df.to_dict(orient="records")
+                sync_inventory_from_records(inv_records)
             except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
         elif use_sample_data:
-            inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+            ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"))
+            inv_records = list_inventory_items()
         else:
             raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
 
@@ -218,7 +251,7 @@ async def analyze_restock(
 
         state_output = run_restock_pipeline(
             budget_lkr=budget_lkr,
-            inventory_records=inv_df.to_dict(orient="records"),
+            inventory_records=inv_records,
             sales_records=sales_df.to_dict(orient="records"),
             thread_id=thread_id,
             planning_horizon_days=planning_horizon_days,
@@ -304,11 +337,12 @@ def chat_copilot_endpoint(req: ChatRequest):
     # If no session has run yet, bootstrap default sample state so the chatbot is immediately grounded
     if not state_values:
         _ensure_seeded()
-        inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+        ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"))
+        inv_records = list_inventory_items()
         sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
         state_values = run_restock_pipeline(
             budget_lkr=30000.0,
-            inventory_records=inv_df.to_dict(orient="records"),
+            inventory_records=inv_records,
             sales_records=sales_df.to_dict(orient="records"),
             thread_id=req.thread_id,
             planning_horizon_days=7,
@@ -330,6 +364,40 @@ def chat_copilot_endpoint(req: ChatRequest):
 def get_order_history():
     """Returns persisted Purchase Order history from SQLite."""
     return {"orders": list_purchase_orders()}
+
+
+@app.post("/api/orders/{po_id}/receive")
+def receive_order_endpoint(
+    po_id: str,
+    req: Optional[ReceiveOrderRequest] = Body(default=None),
+):
+    """Marks an APPROVED Purchase Order as RECEIVED and updates live SQLite inventory."""
+    adjustments = (
+        [item.model_dump() for item in req.items]
+        if req is not None and req.items is not None
+        else None
+    )
+    try:
+        receipt = receive_purchase_order(po_id, adjustments=adjustments)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Purchase order '{po_id}' not found.")
+    except OrderConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    live_inventory = list_inventory_items()
+    for cached_state in _LAST_ANALYZED_STATE.values():
+        if isinstance(cached_state, dict):
+            cached_state["inventory_records"] = live_inventory
+
+    return {
+        "po_id": receipt["po_id"],
+        "status": receipt["status"],
+        "received_at": receipt["received_at"],
+        "updated_items": receipt["updated_items"],
+        "inventory_records": live_inventory,
+    }
 
 
 @app.get("/api/rules")

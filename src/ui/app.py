@@ -22,7 +22,12 @@ from src.agent.guardrails import sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
 from src.backend.db import (
     ensure_suppliers_seeded,
+    ensure_inventory_seeded,
+    sync_inventory_from_records,
+    list_inventory_items,
     list_purchase_orders,
+    receive_purchase_order,
+    OrderConflictError,
     upsert_merchant_rule,
     list_merchant_rules,
     delete_merchant_rule,
@@ -50,6 +55,8 @@ if "pipeline_state" not in st.session_state:
     st.session_state.pipeline_state = None
 if "po_approved" not in st.session_state:
     st.session_state.po_approved = False
+if "pending_receipt" not in st.session_state:
+    st.session_state.pending_receipt = None
 if "chat_messages" not in st.session_state:
     st.session_state.chat_messages = [
         {
@@ -89,12 +96,18 @@ with st.sidebar:
 
     if st.button("✨ Create My Shopping Plan", type="primary", use_container_width=True):
         st.session_state.po_approved = False
+        st.session_state.pending_receipt = None
         with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
+                ensure_suppliers_seeded("data/sample_suppliers.json")
+
                 if uploaded_inv is not None:
                     inv_df = sanitize_csv_dataframe(pd.read_csv(uploaded_inv))
+                    inv_records = inv_df.to_dict(orient="records")
+                    sync_inventory_from_records(inv_records)
                 elif use_sample_data:
-                    inv_df = pd.read_csv("data/sample_inventory.csv")
+                    ensure_inventory_seeded("data/sample_inventory.csv")
+                    inv_records = list_inventory_items()
                 else:
                     st.error("Please upload your Current Stock CSV.")
                     st.stop()
@@ -107,11 +120,9 @@ with st.sidebar:
                     st.error("Please upload your Past Sales CSV.")
                     st.stop()
 
-                ensure_suppliers_seeded("data/sample_suppliers.json")
-
                 state_output = run_restock_pipeline(
                     budget_lkr=budget_lkr,
-                    inventory_records=inv_df.to_dict(orient="records"),
+                    inventory_records=inv_records,
                     sales_records=sales_df.to_dict(orient="records"),
                     thread_id="streamlit_user_session",
                     planning_horizon_days=horizon_days,
@@ -340,6 +351,8 @@ else:
         last_privacy_mode = st.session_state.get("last_privacy_mode")
         if strict_offline_mode or last_privacy_mode == "STRICT_OFFLINE":
             st.info("🔒 **Strict Offline Mode:** All answers are generated locally on your device (0 bytes sent to cloud AI).")
+        elif last_privacy_mode == "LOCAL_RECEIPT_PREVIEW":
+            st.info("📦 **Local Receipt Check (0 Cloud Bytes):** Order receipt preview ran locally with 0 bytes sent to cloud AI.")
         elif last_privacy_mode == "LOCAL_FALLBACK":
             st.info("🛡️ **Local Fallback (Privacy Shield):** Cloud AI unavailable; answered locally on your device with 0 bytes sent.")
         else:
@@ -374,6 +387,10 @@ else:
                 strict_offline_mode=strict_offline_mode,
             )
             st.session_state.last_privacy_mode = res.get("privacy_mode")
+            if res.get("pending_receipt"):
+                st.session_state.pending_receipt = res["pending_receipt"]
+            elif "pending_receipt" in res and res["pending_receipt"] is None:
+                st.session_state.pending_receipt = None
             reply_text = res.get("reply", "")
             st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
@@ -383,6 +400,64 @@ else:
                 if res.get("masked_prompt_preview"):
                     with st.expander("View Masked Data Sent to AI"):
                         st.code(res["masked_prompt_preview"], language=None)
+
+        pending_receipt = st.session_state.get("pending_receipt")
+        if pending_receipt and pending_receipt.get("po_id"):
+            rcpt_po_id = pending_receipt["po_id"]
+            with st.container(border=True):
+                st.markdown(f"#### 📦 Confirm Order Receipt: `{rcpt_po_id}`")
+                st.caption(
+                    f"Status: {pending_receipt.get('status', 'APPROVED')} | "
+                    f"Created: {pending_receipt.get('created_at') or 'N/A'}"
+                )
+                rcpt_adjustments = []
+                for item in pending_receipt.get("items", []):
+                    sku_id = item["sku_id"]
+                    stored_stock = int(item.get("current_stock", 0))
+                    ordered_qty = int(item.get("units_ordered", 0))
+                    c_info, c_sold, c_recv, c_proj = st.columns([2.2, 1.2, 1.2, 1.4])
+                    with c_info:
+                        st.markdown(f"**{item.get('product_name', sku_id)}** (`{sku_id}`)")
+                        st.caption(f"Stored: {stored_stock} | Ordered: {ordered_qty}")
+                    with c_sold:
+                        sold_qty = st.number_input(
+                            "Sold Since Order",
+                            min_value=0,
+                            value=int(item.get("sold_since_order", 0)),
+                            step=1,
+                            key=f"st_rcpt_sold_{rcpt_po_id}_{sku_id}",
+                        )
+                    with c_recv:
+                        recv_qty = st.number_input(
+                            "Received Qty",
+                            min_value=0,
+                            value=int(item.get("received_qty", ordered_qty)),
+                            step=1,
+                            key=f"st_rcpt_recv_{rcpt_po_id}_{sku_id}",
+                        )
+                    projected_stock = max(0, stored_stock - int(sold_qty) + int(recv_qty))
+                    with c_proj:
+                        st.metric("New Stock", f"{projected_stock} units")
+                    rcpt_adjustments.append({
+                        "sku_id": sku_id,
+                        "sold_since_order": int(sold_qty),
+                        "received_qty": int(recv_qty),
+                    })
+
+                if st.button("✅ Confirm Receipt & Update Stock", type="primary", key=f"st_rcpt_confirm_{rcpt_po_id}"):
+                    try:
+                        receipt = receive_purchase_order(rcpt_po_id, adjustments=rcpt_adjustments)
+                        st.session_state.pending_receipt = None
+                        if st.session_state.pipeline_state is not None:
+                            st.session_state.pipeline_state["inventory_records"] = list_inventory_items()
+                        st.session_state.chat_messages.append({
+                            "role": "assistant",
+                            "content": f"✅ Confirmed receipt of **{receipt['po_id']}** at {receipt['received_at']}. Live inventory updated.",
+                        })
+                        st.success(f"Order {receipt['po_id']} marked RECEIVED and stock updated!")
+                        st.rerun()
+                    except (KeyError, OrderConflictError, ValueError) as exc:
+                        st.error(f"Could not confirm receipt: {exc}")
 
     # ---------------- TAB 3: STOCK & DEMAND ----------------
     with tab3:

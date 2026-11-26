@@ -9,6 +9,8 @@ let chatHistory = [];
 let currentExpiryPromo = "";
 let whatsappSupplierMessages = [];
 let pendingSupplierUpdates = [];
+let receiptCardCounter = 0;
+const pendingReceiptsByCardId = new Map();
 
 function isStrictOfflineMode() {
   const el = document.getElementById("input-strict-offline");
@@ -21,6 +23,9 @@ function updatePrivacyPill(privacyMode) {
   if (privacyMode === "STRICT_OFFLINE" || (!privacyMode && isStrictOfflineMode())) {
     pill.innerText = "Strict Offline Mode";
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800";
+  } else if (privacyMode === "LOCAL_RECEIPT_PREVIEW") {
+    pill.innerText = "Local Receipt Check (0 Cloud Bytes)";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-100 text-sky-800";
   } else if (privacyMode === "LOCAL_FALLBACK") {
     pill.innerText = "Local Fallback (Privacy Shield)";
     pill.className = "px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800";
@@ -633,11 +638,197 @@ function formatChatMarkdown(text) {
     .replace(/\n/g, "<br/>");
 }
 
-function appendChatBubble(role, text, isGuardrail = false) {
+function renderPendingReceiptCard(cardId, pendingReceipt) {
+  const items = Array.isArray(pendingReceipt.items) ? pendingReceipt.items : [];
+  const rowsHtml = items.length === 0
+    ? `<div class="text-xs text-slate-500 py-2">No line items found on this purchase order.</div>`
+    : items
+        .map((item, idx) => {
+          const stored = Math.max(0, parseInt(item.current_stock ?? 0, 10) || 0);
+          const ordered = Math.max(0, parseInt(item.units_ordered ?? 0, 10) || 0);
+          const soldDefault = Math.max(0, parseInt(item.sold_since_order ?? 0, 10) || 0);
+          const recvDefault = Math.max(0, parseInt(item.received_qty ?? ordered, 10) || 0);
+          const projected = Math.max(0, stored - soldDefault + recvDefault);
+          return `
+            <div class="p-2.5 rounded-xl bg-white border border-slate-200 space-y-2" data-receipt-row="${idx}">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-bold text-slate-900 text-xs">${escapedUserText(item.product_name || item.sku_id)}</div>
+                  <div class="text-[11px] text-slate-500">SKU: ${escapedUserText(item.sku_id)} · Stored: <strong>${stored}</strong> · Ordered: <strong>${ordered}</strong></div>
+                </div>
+                <div class="text-xs font-semibold text-slate-700">
+                  New Stock: <span data-receipt-projected-idx="${idx}" class="font-bold text-emerald-700">${projected} units</span>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <label class="block text-[11px] text-slate-600">
+                  <span class="block font-semibold mb-0.5">Sold Since Order</span>
+                  <input type="number" min="0" step="1" value="${soldDefault}"
+                    data-receipt-input="sold" data-item-idx="${idx}"
+                    class="receipt-qty-input w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+                </label>
+                <label class="block text-[11px] text-slate-600">
+                  <span class="block font-semibold mb-0.5">Received Qty</span>
+                  <input type="number" min="0" step="1" value="${recvDefault}"
+                    data-receipt-input="received" data-item-idx="${idx}"
+                    class="receipt-qty-input w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+                </label>
+              </div>
+            </div>`;
+        })
+        .join("");
+
+  return `
+    <div id="${escapedUserText(cardId)}" class="mt-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div class="text-xs font-bold text-slate-900">Confirm Order Receipt: ${escapedUserText(pendingReceipt.po_id)}</div>
+          <div class="text-[11px] text-slate-500">Created: ${escapedUserText(pendingReceipt.created_at || "N/A")}</div>
+        </div>
+        <span data-receipt-badge="${escapedUserText(cardId)}" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">${escapedUserText(pendingReceipt.status || "APPROVED")}</span>
+      </div>
+      <div class="space-y-2">${rowsHtml}</div>
+      <div data-receipt-status="${escapedUserText(cardId)}" class="hidden rounded-lg px-3 py-2 text-xs font-semibold"></div>
+      <button type="button" data-receipt-confirm="${escapedUserText(cardId)}"
+        class="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-1.5">
+        Confirm Receipt &amp; Update Stock
+      </button>
+    </div>`;
+}
+
+function wirePendingReceiptCard(cardEl, cardId, pendingReceipt) {
+  if (!cardEl || !pendingReceipt) return;
+  const items = Array.isArray(pendingReceipt.items) ? pendingReceipt.items : [];
+
+  const updateRowPreview = (idx) => {
+    const item = items[idx];
+    if (!item) return;
+    const stored = Math.max(0, parseInt(item.current_stock ?? 0, 10) || 0);
+    const soldEl = cardEl.querySelector(`input[data-receipt-input="sold"][data-item-idx="${idx}"]`);
+    const recvEl = cardEl.querySelector(`input[data-receipt-input="received"][data-item-idx="${idx}"]`);
+    const projEl = cardEl.querySelector(`[data-receipt-projected-idx="${idx}"]`);
+    const sold = Math.max(0, parseInt((soldEl && soldEl.value) || "0", 10) || 0);
+    const received = Math.max(0, parseInt((recvEl && recvEl.value) || "0", 10) || 0);
+    const projected = Math.max(0, stored - sold + received);
+    if (projEl) {
+      projEl.innerText = `${projected} units`;
+    }
+  };
+
+  cardEl.querySelectorAll("input.receipt-qty-input").forEach((inputEl) => {
+    inputEl.addEventListener("input", () => {
+      const idx = parseInt(inputEl.dataset.itemIdx || "-1", 10);
+      if (idx >= 0) updateRowPreview(idx);
+    });
+  });
+
+  const confirmBtn = cardEl.querySelector(`[data-receipt-confirm="${cardId}"]`);
+  if (confirmBtn) {
+    confirmBtn.addEventListener("click", () => confirmOrderReceipt(cardId));
+  }
+}
+
+async function confirmOrderReceipt(cardId) {
+  const pendingReceipt = pendingReceiptsByCardId.get(cardId);
+  const cardEl = document.getElementById(cardId);
+  if (!pendingReceipt || !cardEl) return;
+
+  const statusEl = cardEl.querySelector(`[data-receipt-status="${cardId}"]`);
+  const confirmBtn = cardEl.querySelector(`[data-receipt-confirm="${cardId}"]`);
+  const badgeEl = cardEl.querySelector(`[data-receipt-badge="${cardId}"]`);
+  const inputs = Array.from(cardEl.querySelectorAll("input.receipt-qty-input"));
+  const items = Array.isArray(pendingReceipt.items) ? pendingReceipt.items : [];
+
+  const showCardStatus = (msg, isError) => {
+    if (!statusEl) return;
+    statusEl.className = isError
+      ? "rounded-lg px-3 py-2 text-xs font-semibold bg-rose-50 border border-rose-200 text-rose-700"
+      : "rounded-lg px-3 py-2 text-xs font-semibold bg-sky-50 border border-sky-200 text-sky-800";
+    statusEl.innerText = msg;
+    statusEl.classList.remove("hidden");
+  };
+
+  const adjustments = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const soldEl = cardEl.querySelector(`input[data-receipt-input="sold"][data-item-idx="${idx}"]`);
+    const recvEl = cardEl.querySelector(`input[data-receipt-input="received"][data-item-idx="${idx}"]`);
+    const soldNum = Number((soldEl && soldEl.value) !== "" ? soldEl.value : "0");
+    const recvNum = Number((recvEl && recvEl.value) !== "" ? recvEl.value : "0");
+    if (!Number.isInteger(soldNum) || soldNum < 0 || !Number.isInteger(recvNum) || recvNum < 0) {
+      showCardStatus("Sold Since Order and Received Qty must be non-negative whole numbers.", true);
+      return;
+    }
+    adjustments.push({
+      sku_id: String(item.sku_id),
+      sold_since_order: soldNum,
+      received_qty: recvNum,
+    });
+  }
+
+  inputs.forEach((inp) => { inp.disabled = true; });
+  if (confirmBtn) {
+    confirmBtn.disabled = true;
+    confirmBtn.innerText = "Confirming Receipt...";
+  }
+  if (statusEl) statusEl.classList.add("hidden");
+
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(pendingReceipt.po_id)}/receive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: adjustments }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      inputs.forEach((inp) => { inp.disabled = false; });
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.innerText = "Confirm Receipt & Update Stock";
+      }
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map((d) => d.msg).join("; ")
+        : (data.detail || "Could not confirm order receipt.");
+      showCardStatus(detail, true);
+      return;
+    }
+
+    if (badgeEl) {
+      badgeEl.innerText = "RECEIVED";
+      badgeEl.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800";
+    }
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.className = "w-full py-2 px-3 rounded-lg bg-slate-200 text-slate-600 font-bold text-xs cursor-not-allowed flex items-center justify-center gap-1.5";
+      confirmBtn.innerText = "Confirmed & Stock Updated";
+    }
+    showCardStatus(`Order ${data.po_id} marked RECEIVED (${data.received_at}). Live inventory updated.`, false);
+
+    const updatedSummary = (data.updated_items || [])
+      .map((it) => `- **${it.product_name} (${it.sku_id})**: ${it.before_stock} -> **${it.after_stock}** units (sold ${it.sold_since_order}, received ${it.received_qty})`)
+      .join("\n");
+    const confirmReply = `Confirmed receipt of **${data.po_id}** (${data.received_at}).${updatedSummary ? "\n" + updatedSummary : ""}`;
+    appendChatBubble("assistant", confirmReply, false, null);
+    chatHistory.push({ role: "assistant", content: confirmReply });
+
+    await loadOrderHistory();
+    await runAnalysis();
+  } catch (err) {
+    inputs.forEach((inp) => { inp.disabled = false; });
+    if (confirmBtn) {
+      confirmBtn.disabled = false;
+      confirmBtn.innerText = "Confirm Receipt & Update Stock";
+    }
+    showCardStatus(`Connection error confirming receipt: ${err.message}`, true);
+  }
+}
+
+function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null) {
   const container = document.getElementById("chat-messages");
   if (!container) return;
 
   const wrapper = document.createElement("div");
+  let cardId = null;
   if (role === "user") {
     wrapper.className = "flex items-start justify-end gap-3";
     wrapper.innerHTML = `
@@ -648,17 +839,28 @@ function appendChatBubble(role, text, isGuardrail = false) {
     const borderClass = isGuardrail
       ? "bg-rose-50 border-rose-200 text-rose-800"
       : "bg-white border-slate-200 text-slate-700";
+    let receiptCardHtml = "";
+    if (pendingReceipt && pendingReceipt.po_id && Array.isArray(pendingReceipt.items)) {
+      cardId = `receipt-card-${++receiptCardCounter}`;
+      pendingReceiptsByCardId.set(cardId, pendingReceipt);
+      receiptCardHtml = renderPendingReceiptCard(cardId, pendingReceipt);
+    }
     wrapper.className = "flex items-start gap-3";
     wrapper.innerHTML = `
       <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
         <i data-lucide="bot" class="w-4 h-4 text-white"></i>
       </div>
       <div class="border ${borderClass} rounded-2xl rounded-tl-sm px-4 py-3 max-w-2xl leading-relaxed shadow-sm">
-        ${formatChatMarkdown(text)}
+        <div>${formatChatMarkdown(text)}</div>
+        ${receiptCardHtml}
       </div>`;
   }
 
   container.appendChild(wrapper);
+  if (cardId && pendingReceipt) {
+    const cardEl = document.getElementById(cardId);
+    wirePendingReceiptCard(cardEl, cardId, pendingReceipt);
+  }
   container.scrollTop = container.scrollHeight;
   refreshIcons();
 }
@@ -723,7 +925,7 @@ async function submitChatMessage(message) {
     if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
     const data = await res.json();
     const reply = data.reply || "Unable to generate response.";
-    appendChatBubble("assistant", reply, Boolean(data.guardrail_triggered));
+    appendChatBubble("assistant", reply, Boolean(data.guardrail_triggered), data.pending_receipt || null);
     chatHistory.push({ role: "assistant", content: reply });
     updatePrivacyPill(data.privacy_mode);
     const previewEl = document.getElementById("masked-preview-text");
@@ -773,17 +975,24 @@ async function loadOrderHistory() {
       return;
     }
     tbody.innerHTML = orders
-      .map(
-        (o) => `
+      .map((o) => {
+        const statusNorm = String(o.status || "").toUpperCase();
+        const statusClass =
+          statusNorm === "RECEIVED"
+            ? "bg-sky-100 text-sky-800"
+            : statusNorm === "APPROVED"
+            ? "bg-emerald-100 text-emerald-800"
+            : "bg-slate-100 text-slate-700";
+        return `
         <tr class="hover:bg-slate-50">
           <td class="py-3 px-4 font-semibold text-slate-900">${escapedUserText(o.po_id)}</td>
           <td class="py-3 px-4 text-slate-600">${escapedUserText(o.created_at)}</td>
           <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(o.budget_lkr)}</td>
           <td class="py-3 px-4 text-right font-bold text-emerald-700">LKR ${fmtLKR(o.total_spent_lkr)}</td>
-          <td class="py-3 px-4 text-center"><span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">${escapedUserText(o.status)}</span></td>
+          <td class="py-3 px-4 text-center"><span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${statusClass}">${escapedUserText(o.status)}</span></td>
           <td class="py-3 px-4 text-right text-slate-700">${(o.items || []).length} items</td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join("");
   } catch (e) {
     tbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-slate-400">Unable to load order history.</td></tr>`;
