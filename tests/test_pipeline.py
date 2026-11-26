@@ -278,3 +278,146 @@ def test_merchant_rules_crud_and_replan_persistence():
     assert all(it["sku_id"] != "SKU-002" for it in resumed_block["optimized_items"])
 
     assert delete_merchant_rule("SKU-002") is True
+
+
+def test_po_audit_detects_conflicts_concentration_confidence_and_clean():
+    from src.agent.po_audit import audit_purchase_order
+
+    clean_po = {
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 6000.0,
+        "rationale": "Total spent LKR 6,000.00 across two steady staples.",
+        "items": [
+            {"sku_id": "SKU-1", "product_name": "Rice", "units_ordered": 10, "total_cost_lkr": 3200.0, "confidence_level": "HIGH"},
+            {"sku_id": "SKU-2", "product_name": "Dhal", "units_ordered": 10, "total_cost_lkr": 2800.0, "confidence_level": "HIGH"},
+        ],
+    }
+    clean_res = audit_purchase_order(clean_po, {"deficits": clean_po["items"], "expiry_alerts": [], "overstock_items": []})
+    assert clean_res["status"] == "CLEAN"
+    assert clean_res["critical_count"] == 0
+    assert clean_res["warning_count"] == 0
+    assert clean_res["checks"] == []
+
+    risky_po = {
+        "budget_limit_lkr": 5000.0,
+        "total_spent_lkr": 5200.0,
+        "rationale": "Total spent LKR 1,000.00 only.",
+        "items": [
+            {"sku_id": "SKU-EXP", "product_name": "Fresh Milk", "units_ordered": 10, "total_cost_lkr": 4000.0, "confidence_level": "LOW"},
+            {"sku_id": "SKU-OV", "product_name": "Tea Pack", "units_ordered": 4, "total_cost_lkr": 1200.0, "confidence_level": "HIGH"},
+        ],
+    }
+    risky_res = audit_purchase_order(
+        risky_po,
+        {
+            "deficits": [{"sku_id": "SKU-EXP"}, {"sku_id": "SKU-OV"}],
+            "expiry_alerts": [{"sku_id": "SKU-EXP", "days_to_expiry": 2}],
+            "overstock_items": [{"sku_id": "SKU-OV"}],
+        },
+    )
+    codes = {c["code"] for c in risky_res["checks"]}
+    assert risky_res["status"] == "CRITICAL_FLAGS"
+    assert risky_res["critical_count"] == 2
+    assert risky_res["warning_count"] == 4
+    assert {
+        "budget_overrun",
+        "expiry_conflict",
+        "overstock_conflict",
+        "budget_concentration",
+        "low_confidence_spend",
+        "rationale_mismatch",
+    }.issubset(codes)
+
+
+def test_po_audit_warnings_status_and_edge_cases():
+    from src.agent.po_audit import audit_purchase_order
+
+    # 0 days_to_expiry must still be treated as CRITICAL (<= 3), not defaulted to 999
+    zero_exp_po = {
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 1000.0,
+        "rationale": "",
+        "items": [{"sku_id": "SKU-Z", "product_name": "Yogurt", "units_ordered": 2, "total_cost_lkr": 1000.0, "confidence_level": "HIGH"}],
+    }
+    zero_exp_res = audit_purchase_order(
+        zero_exp_po,
+        {
+            "deficits": [{"sku_id": "SKU-Z"}],  # len == 1 -> no budget_concentration
+            "expiry_alerts": [{"sku_id": "SKU-Z", "days_to_expiry": 0}],
+            "overstock_items": [],
+        },
+    )
+    assert zero_exp_res["status"] == "CRITICAL_FLAGS"
+    assert [c["code"] for c in zero_exp_res["checks"]] == ["expiry_conflict"]
+
+    # WARNINGS-only status (days_to_expiry=4 is safe, overstock triggers WARNING)
+    warn_po = {
+        "budget_limit_lkr": 10000.0,
+        "total_spent_lkr": 2000.0,
+        "rationale": "Allocated LKR 2,000.00.",
+        "items": [{"sku_id": "SKU-W", "product_name": "Sugar", "units_ordered": 5, "total_cost_lkr": 2000.0, "confidence_level": "MEDIUM"}],
+    }
+    warn_res = audit_purchase_order(
+        warn_po,
+        {
+            "deficits": [{"sku_id": "SKU-W"}],
+            "expiry_alerts": [{"sku_id": "SKU-W", "days_to_expiry": 4}],
+            "overstock_items": [{"sku_id": "SKU-W"}],
+        },
+    )
+    assert warn_res["status"] == "WARNINGS"
+    assert warn_res["critical_count"] == 0
+    assert warn_res["warning_count"] == 1
+    assert warn_res["checks"][0]["code"] == "overstock_conflict"
+
+    # Empty items with positive cited spend in rationale -> rationale_mismatch
+    empty_po = {
+        "budget_limit_lkr": 5000.0,
+        "total_spent_lkr": 0.0,
+        "rationale": "Budget used: Rs. 2,500.00 on urgent items.",
+        "items": [],
+    }
+    empty_res = audit_purchase_order(empty_po, {})
+    assert empty_res["status"] == "WARNINGS"
+    assert [c["code"] for c in empty_res["checks"]] == ["rationale_mismatch"]
+
+    # Missing / None fields never crash
+    safe_res = audit_purchase_order(
+        {"budget_limit_lkr": None, "total_spent_lkr": None, "rationale": None, "items": None},
+        {"deficits": None, "expiry_alerts": [{"sku_id": "X", "days_to_expiry": None}], "overstock_items": None},
+    )
+    assert safe_res["status"] == "CLEAN"
+
+
+def test_pipeline_attaches_audit_report_before_approval_gate():
+    from src.agent.graph import create_stockwise_pipeline
+
+    pipeline = create_stockwise_pipeline()
+    expected_nodes = {
+        "analyze_stock",
+        "source_suppliers",
+        "optimize_budget",
+        "reason_and_draft",
+        "human_approval_gate",
+        "export_order",
+        "replan",
+    }
+    assert expected_nodes.issubset(set(pipeline.nodes.keys()))
+    assert len([n for n in pipeline.nodes.keys() if n != "__start__"]) == 7
+
+    inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+    sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+    seed_suppliers_from_json(str(ROOT_DIR / "data" / "sample_suppliers.json"))
+
+    state = run_restock_pipeline(
+        budget_lkr=30000.0,
+        inventory_records=inv_df.to_dict(orient="records"),
+        sales_records=sales_df.to_dict(orient="records"),
+        thread_id="test_po_audit_pipeline",
+        strict_offline_mode=True,
+    )
+    audit_report = state.get("audit_report")
+    assert isinstance(audit_report, dict)
+    assert audit_report["status"] in ("CLEAN", "WARNINGS", "CRITICAL_FLAGS")
+    assert "critical_count" in audit_report and "warning_count" in audit_report and "checks" in audit_report
+    assert state.get("final_purchase_order", {}).get("audit_report") == audit_report

@@ -30,9 +30,11 @@ for p in [str(SRC_DIR), str(ROOT_DIR), str(CURRENT_DIR)]:
 try:
     from agent.state import RestockState
     from agent.guardrails import validate_budget_bounds, sanitize_merchant_input
+    from agent.po_audit import audit_purchase_order
 except ImportError:
     from state import RestockState
     from guardrails import validate_budget_bounds, sanitize_merchant_input
+    from po_audit import audit_purchase_order
 
 from forecasting.analyzer import (
     calculate_inventory_deficits,
@@ -189,10 +191,13 @@ def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
 
     # Generate draft PO document
     draft_po = generate_purchase_order_document(allocation_plan, rationale)
+    audit_report = audit_purchase_order(draft_po, state.model_dump())
+    draft_po["audit_report"] = audit_report
 
     return {
         "agent_rationale": rationale,
-        "final_purchase_order": draft_po
+        "final_purchase_order": draft_po,
+        "audit_report": audit_report,
     }
 
 
