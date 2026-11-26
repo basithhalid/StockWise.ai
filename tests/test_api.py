@@ -1089,6 +1089,87 @@ def test_api_csv_export_404_empty_receipt_sales_and_round_trip():
     assert no_sales_after_sample.status_code == 400
 
 
+def test_api_analyze_rejected_sales_csv_does_not_mutate_inventory_sqlite():
+    from src.backend.db import list_inventory_items, get_inventory_source
+
+    valid_inv_csv = (
+        "sku_id,product_name,category,current_stock,min_safety_stock,unit_cost_lkr,selling_price_lkr,expiry_date\n"
+        "SKU-001,Anchor Milk Powder 400g,Dairy,99,20,1040.0,1200.0,2027-01-01\n"
+    ).encode("utf-8")
+
+    # 1. Fresh empty DB: valid inventory_csv + missing sales_csv -> 400 and NO SQLite inventory write
+    res_missing = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "atomic_reject_missing_sales",
+        },
+        files={"inventory_csv": ("inv.csv", valid_inv_csv, "text/csv")},
+    )
+    assert res_missing.status_code == 400
+    assert list_inventory_items() == []
+    assert get_inventory_source() is None
+
+    # 2. Seed sample data -> valid inventory_csv + invalid/missing-column sales_csv -> 400 and sample inventory untouched
+    seed_res = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": True,
+            "strict_offline_mode": True,
+            "thread_id": "atomic_seed_sample",
+        },
+    )
+    assert seed_res.status_code == 200
+    before_inv = list_inventory_items()
+    assert len(before_inv) == 12
+    assert get_inventory_source() == "sample"
+
+    bad_sales_csv = b"date,sku_id\n2026-11-20,SKU-001\n"
+    res_invalid = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "atomic_reject_invalid_sales",
+        },
+        files={
+            "inventory_csv": ("inv.csv", valid_inv_csv, "text/csv"),
+            "sales_csv": ("sales.csv", bad_sales_csv, "text/csv"),
+        },
+    )
+    assert res_invalid.status_code == 400
+    assert list_inventory_items() == before_inv
+    assert get_inventory_source() == "sample"
+
+    # 3. Valid inventory_csv + 0-row sales_csv -> 400 and sample inventory still untouched
+    zero_row_sales_csv = b"date,sku_id,units_sold\n"
+    res_zero = client.post(
+        "/api/analyze",
+        data={
+            "budget_lkr": 30000.0,
+            "planning_horizon_days": 7,
+            "use_sample_data": False,
+            "strict_offline_mode": True,
+            "thread_id": "atomic_reject_zero_sales",
+        },
+        files={
+            "inventory_csv": ("inv.csv", valid_inv_csv, "text/csv"),
+            "sales_csv": ("sales.csv", zero_row_sales_csv, "text/csv"),
+        },
+    )
+    assert res_zero.status_code == 400
+    assert list_inventory_items() == before_inv
+    assert get_inventory_source() == "sample"
+
+
+
 
 
 

@@ -21,6 +21,12 @@ from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
 from src.agent.guardrails import sanitize_csv_dataframe
 from src.agent.orchestrator import chat_with_stockwise_agent
 from src.backend.db import (
+    INVENTORY_EXPORT_COLUMNS,
+    SALES_EXPORT_COLUMNS,
+    serialize_csv_records,
+    prepare_inventory_rows,
+    prepare_sales_rows,
+    sync_inventory_and_sales_from_records,
     ensure_suppliers_seeded,
     ensure_inventory_seeded,
     sync_inventory_from_records,
@@ -54,29 +60,6 @@ def _format_confidence_label(row: dict) -> str:
     if conf_lvl and conf_score is not None:
         return f"{conf_lvl} ({conf_score}%)"
     return conf_lvl or "N/A"
-
-
-INVENTORY_EXPORT_COLUMNS = [
-    "sku_id",
-    "product_name",
-    "category",
-    "current_stock",
-    "min_safety_stock",
-    "unit_cost_lkr",
-    "selling_price_lkr",
-    "expiry_date",
-]
-SALES_EXPORT_COLUMNS = ["date", "sku_id", "units_sold"]
-
-
-def _build_csv_export_bytes(rows: list, columns: list) -> bytes:
-    """Serializes SQLite records into sanitized UTF-8 CSV bytes for Streamlit download buttons."""
-    df = pd.DataFrame(rows).reindex(columns=columns)
-    for col in ("category", "expiry_date"):
-        if col in df.columns:
-            df[col] = df[col].fillna("")
-    df = sanitize_csv_dataframe(df)
-    return df.to_csv(index=False).encode("utf-8")
 
 
 if "pipeline_state" not in st.session_state:
@@ -141,6 +124,8 @@ with st.sidebar:
                 ensure_suppliers_seeded(str(ROOT_DIR / "data" / "sample_suppliers.json"))
 
                 if not use_sample_data:
+                    inv_to_sync = None
+                    new_inv_sig = None
                     if uploaded_inv is not None:
                         file_sig = (
                             getattr(uploaded_inv, "name", None),
@@ -157,20 +142,17 @@ with st.sidebar:
                             if inv_df.empty:
                                 st.error("Uploaded Current Stock CSV contains no rows.")
                                 st.stop()
-                            inv_records = inv_df.to_dict(orient="records")
-                            sync_inventory_from_records(inv_records, source="custom")
-                            inv_records = list_inventory_items()
-                            st.session_state.synced_inv_signature = file_sig
-                        else:
-                            inv_records = existing_inv
+                            inv_to_sync = inv_df.to_dict(orient="records")
+                            prepare_inventory_rows(inv_to_sync)
+                            new_inv_sig = file_sig
                     else:
                         existing_inv = list_inventory_items()
-                        if get_inventory_source() == "custom" and existing_inv:
-                            inv_records = existing_inv
-                        else:
+                        if not (get_inventory_source() == "custom" and existing_inv):
                             st.error("Please upload your Current Stock CSV.")
                             st.stop()
 
+                    sales_to_sync = None
+                    new_sales_sig = None
                     if uploaded_sales is not None:
                         sales_sig = (
                             getattr(uploaded_sales, "name", None),
@@ -187,19 +169,28 @@ with st.sidebar:
                             if sales_df.empty:
                                 st.error("Uploaded Past Sales CSV contains no rows.")
                                 st.stop()
-                            sales_records = sales_df.to_dict(orient="records")
-                            sync_sales_from_records(sales_records, source="custom")
-                            sales_records = list_sales_records()
-                            st.session_state.synced_sales_signature = sales_sig
-                        else:
-                            sales_records = existing_sales
+                            sales_to_sync = sales_df.to_dict(orient="records")
+                            prepare_sales_rows(sales_to_sync)
+                            new_sales_sig = sales_sig
                     else:
                         existing_sales = list_sales_records()
-                        if get_sales_source() == "custom" and existing_sales:
-                            sales_records = existing_sales
-                        else:
+                        if not (get_sales_source() == "custom" and existing_sales):
                             st.error("Please upload your Past Sales CSV.")
                             st.stop()
+
+                    if inv_to_sync is not None or sales_to_sync is not None:
+                        sync_inventory_and_sales_from_records(
+                            inventory_records=inv_to_sync,
+                            sales_records=sales_to_sync,
+                            inventory_source="custom" if inv_to_sync is not None else None,
+                            sales_source="custom" if sales_to_sync is not None else None,
+                        )
+                    if new_inv_sig is not None:
+                        st.session_state.synced_inv_signature = new_inv_sig
+                    if new_sales_sig is not None:
+                        st.session_state.synced_sales_signature = new_sales_sig
+                    inv_records = list_inventory_items()
+                    sales_records = list_sales_records()
                 else:
                     st.session_state.synced_inv_signature = None
                     st.session_state.synced_sales_signature = None
@@ -209,12 +200,22 @@ with st.sidebar:
                         get_inventory_source() == "custom" or get_sales_source() == "custom"
                     )
                     if switching_from_custom:
-                        if sample_inv_path.exists():
-                            sample_inv_df = sanitize_csv_dataframe(pd.read_csv(sample_inv_path))
-                            sync_inventory_from_records(sample_inv_df.to_dict(orient="records"), source="sample")
-                        if sample_sales_path.exists():
-                            sample_sales_df = sanitize_csv_dataframe(pd.read_csv(sample_sales_path))
-                            sync_sales_from_records(sample_sales_df.to_dict(orient="records"), source="sample")
+                        sample_inv_recs = (
+                            sanitize_csv_dataframe(pd.read_csv(sample_inv_path)).to_dict(orient="records")
+                            if sample_inv_path.exists()
+                            else None
+                        )
+                        sample_sales_recs = (
+                            sanitize_csv_dataframe(pd.read_csv(sample_sales_path)).to_dict(orient="records")
+                            if sample_sales_path.exists()
+                            else None
+                        )
+                        sync_inventory_and_sales_from_records(
+                            inventory_records=sample_inv_recs,
+                            sales_records=sample_sales_recs,
+                            inventory_source="sample" if sample_inv_recs is not None else None,
+                            sales_source="sample" if sample_sales_recs is not None else None,
+                        )
                     else:
                         ensure_inventory_seeded(str(sample_inv_path))
                         ensure_sales_seeded(str(sample_sales_path))
@@ -542,7 +543,7 @@ else:
                         if inv_export_rows:
                             st.download_button(
                                 "📥 Download inventory_live.csv",
-                                data=_build_csv_export_bytes(inv_export_rows, INVENTORY_EXPORT_COLUMNS),
+                                data=serialize_csv_records(inv_export_rows, INVENTORY_EXPORT_COLUMNS).encode("utf-8"),
                                 file_name="inventory_live.csv",
                                 mime="text/csv",
                                 use_container_width=True,
@@ -558,7 +559,7 @@ else:
                         if sales_export_rows:
                             st.download_button(
                                 "📥 Download sales_live.csv",
-                                data=_build_csv_export_bytes(sales_export_rows, SALES_EXPORT_COLUMNS),
+                                data=serialize_csv_records(sales_export_rows, SALES_EXPORT_COLUMNS).encode("utf-8"),
                                 file_name="sales_live.csv",
                                 mime="text/csv",
                                 use_container_width=True,
@@ -616,6 +617,7 @@ else:
                     try:
                         receipt = receive_purchase_order(rcpt_po_id, adjustments=rcpt_adjustments)
                         st.session_state.pending_receipt = None
+                        st.session_state.csv_export = None
                         live_inv = list_inventory_items()
                         live_sales = list_sales_records()
                         if live_sales:

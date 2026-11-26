@@ -392,14 +392,39 @@ def set_sales_source(source: str, db_path: Optional[str] = None) -> None:
     _set_metadata_source("sales_source", source, "sales", db_path=db_path)
 
 
-def sync_inventory_from_records(
-    records: List[Dict[str, Any]],
-    db_path: Optional[str] = None,
-    source: Optional[str] = None,
-) -> int:
-    """Replaces all inventory_items rows atomically from sanitized inventory record dicts."""
-    normalized_source = _validate_source_label(source, "inventory") if source is not None else None
-    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+INVENTORY_EXPORT_COLUMNS = [
+    "sku_id",
+    "product_name",
+    "category",
+    "current_stock",
+    "min_safety_stock",
+    "unit_cost_lkr",
+    "selling_price_lkr",
+    "expiry_date",
+]
+SALES_EXPORT_COLUMNS = ["date", "sku_id", "units_sold"]
+
+
+def serialize_csv_records(rows: List[Dict[str, Any]], columns: List[str]) -> str:
+    """Serializes SQLite records into a formula-sanitized CSV string with exact column ordering."""
+    import pandas as pd
+
+    try:
+        from src.agent.guardrails import sanitize_csv_dataframe
+    except ImportError:
+        from agent.guardrails import sanitize_csv_dataframe
+
+    df = pd.DataFrame(rows).reindex(columns=columns)
+    for col in ("category", "expiry_date"):
+        if col in df.columns:
+            df[col] = df[col].fillna("")
+    df = sanitize_csv_dataframe(df)
+    return df.to_csv(index=False)
+
+
+def prepare_inventory_rows(records: List[Dict[str, Any]], now_ts: Optional[str] = None) -> List[Tuple[Any, ...]]:
+    """Validates and normalizes inventory record dicts into SQLite insert tuples."""
+    ts = now_ts or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sanitized_rows: List[Tuple[Any, ...]] = []
     for rec in records:
         if not isinstance(rec, dict):
@@ -426,30 +451,125 @@ def sync_inventory_from_records(
                 unit_cost_lkr,
                 selling_price_lkr,
                 expiry_date,
-                now_ts,
+                ts,
             )
         )
+    return sanitized_rows
+
+
+def prepare_sales_rows(records: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
+    """Validates and aggregates sales record dicts into sorted (date, sku_id, units_sold) tuples."""
+    aggregated: Dict[Tuple[str, str], int] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid sales record: {rec!r}")
+        raw_date = rec.get("date")
+        if isinstance(raw_date, bool):
+            raise ValueError(f"Invalid sales record date: {raw_date!r}")
+        date_str = _normalize_optional_text(raw_date)
+        if not date_str:
+            raise ValueError("Sales record missing required date.")
+        raw_sku = rec.get("sku_id")
+        if isinstance(raw_sku, bool):
+            raise ValueError(f"Invalid sales record sku_id: {raw_sku!r}")
+        sku_id = _normalize_optional_text(raw_sku)
+        if not sku_id:
+            raise ValueError("Sales record missing required sku_id.")
+        units_sold = _coerce_non_negative_int(
+            rec.get("units_sold"), "units_sold", f"{date_str}/{sku_id}"
+        )
+        key = (date_str, sku_id)
+        aggregated[key] = aggregated.get(key, 0) + units_sold
+    return [(d, s, aggregated[(d, s)]) for (d, s) in sorted(aggregated.keys())]
+
+
+def _write_inventory_rows(
+    cursor: sqlite3.Cursor,
+    sanitized_rows: List[Tuple[Any, ...]],
+    normalized_source: Optional[str],
+) -> None:
+    """Replaces inventory_items rows and optional inventory_source metadata using an open cursor."""
+    cursor.execute("DELETE FROM inventory_items")
+    if sanitized_rows:
+        cursor.executemany(
+            """
+            INSERT INTO inventory_items (
+                sku_id, product_name, category, current_stock,
+                min_safety_stock, unit_cost_lkr, selling_price_lkr,
+                expiry_date, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            sanitized_rows,
+        )
+    if normalized_source is not None:
+        _upsert_metadata_value(cursor, "inventory_source", normalized_source)
+
+
+def _write_sales_rows(
+    cursor: sqlite3.Cursor,
+    sorted_rows: List[Tuple[str, str, int]],
+    normalized_source: Optional[str],
+) -> None:
+    """Replaces sales_records rows and optional sales_source metadata using an open cursor."""
+    cursor.execute("DELETE FROM sales_records")
+    if sorted_rows:
+        cursor.executemany(
+            """
+            INSERT INTO sales_records (date, sku_id, units_sold)
+            VALUES (?, ?, ?)
+            """,
+            sorted_rows,
+        )
+    if normalized_source is not None:
+        _upsert_metadata_value(cursor, "sales_source", normalized_source)
+
+
+def sync_inventory_and_sales_from_records(
+    inventory_records: Optional[List[Dict[str, Any]]] = None,
+    sales_records: Optional[List[Dict[str, Any]]] = None,
+    inventory_source: Optional[str] = None,
+    sales_source: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Tuple[int, int]:
+    """Validates both record sets upfront and updates SQLite inventory & sales in one transaction."""
+    norm_inv_source = (
+        _validate_source_label(inventory_source, "inventory") if inventory_source is not None else None
+    )
+    norm_sales_source = (
+        _validate_source_label(sales_source, "sales") if sales_source is not None else None
+    )
+    inv_rows = prepare_inventory_rows(inventory_records) if inventory_records is not None else None
+    sales_rows = prepare_sales_rows(sales_records) if sales_records is not None else None
+
+    if inv_rows is None and sales_rows is None:
+        return 0, 0
 
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
         with conn:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM inventory_items")
-            if sanitized_rows:
-                cursor.executemany(
-                    """
-                    INSERT INTO inventory_items (
-                        sku_id, product_name, category, current_stock,
-                        min_safety_stock, unit_cost_lkr, selling_price_lkr,
-                        expiry_date, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    sanitized_rows,
-                )
-            if normalized_source is not None:
-                _upsert_metadata_value(cursor, "inventory_source", normalized_source)
+            if inv_rows is not None:
+                _write_inventory_rows(cursor, inv_rows, norm_inv_source)
+            if sales_rows is not None:
+                _write_sales_rows(cursor, sales_rows, norm_sales_source)
+    return (len(inv_rows) if inv_rows is not None else 0, len(sales_rows) if sales_rows is not None else 0)
+
+
+def sync_inventory_from_records(
+    records: List[Dict[str, Any]],
+    db_path: Optional[str] = None,
+    source: Optional[str] = None,
+) -> int:
+    """Replaces all inventory_items rows atomically from sanitized inventory record dicts."""
+    normalized_source = _validate_source_label(source, "inventory") if source is not None else None
+    sanitized_rows = prepare_inventory_rows(records)
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            _write_inventory_rows(conn.cursor(), sanitized_rows, normalized_source)
     return len(sanitized_rows)
 
 
@@ -493,45 +613,12 @@ def sync_sales_from_records(
 ) -> int:
     """Replaces all sales_records rows atomically, aggregating duplicate (date, sku_id) entries."""
     normalized_source = _validate_source_label(source, "sales") if source is not None else None
-    aggregated: Dict[Tuple[str, str], int] = {}
-    for rec in records:
-        if not isinstance(rec, dict):
-            raise ValueError(f"Invalid sales record: {rec!r}")
-        raw_date = rec.get("date")
-        if isinstance(raw_date, bool):
-            raise ValueError(f"Invalid sales record date: {raw_date!r}")
-        date_str = _normalize_optional_text(raw_date)
-        if not date_str:
-            raise ValueError("Sales record missing required date.")
-        raw_sku = rec.get("sku_id")
-        if isinstance(raw_sku, bool):
-            raise ValueError(f"Invalid sales record sku_id: {raw_sku!r}")
-        sku_id = _normalize_optional_text(raw_sku)
-        if not sku_id:
-            raise ValueError("Sales record missing required sku_id.")
-        units_sold = _coerce_non_negative_int(
-            rec.get("units_sold"), "units_sold", f"{date_str}/{sku_id}"
-        )
-        key = (date_str, sku_id)
-        aggregated[key] = aggregated.get(key, 0) + units_sold
-
-    sorted_rows = [(d, s, aggregated[(d, s)]) for (d, s) in sorted(aggregated.keys())]
+    sorted_rows = prepare_sales_rows(records)
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
         with conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM sales_records")
-            if sorted_rows:
-                cursor.executemany(
-                    """
-                    INSERT INTO sales_records (date, sku_id, units_sold)
-                    VALUES (?, ?, ?)
-                    """,
-                    sorted_rows,
-                )
-            if normalized_source is not None:
-                _upsert_metadata_value(cursor, "sales_source", normalized_source)
+            _write_sales_rows(conn.cursor(), sorted_rows, normalized_source)
     return len(sorted_rows)
 
 

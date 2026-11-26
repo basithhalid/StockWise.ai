@@ -907,8 +907,10 @@ function renderCsvExportCard(csvExport) {
   const invCount = Number(csvExport.inventory_count ?? 0);
   const salesCount = Number(csvExport.sales_count ?? 0);
   const asOf = escapedUserText(csvExport.as_of || "");
-  const rawInvUrl = typeof csvExport.inventory_url === "string" && csvExport.inventory_url.startsWith("/") ? csvExport.inventory_url : "";
-  const rawSalesUrl = typeof csvExport.sales_url === "string" && csvExport.sales_url.startsWith("/") ? csvExport.sales_url : "";
+  const isSafeRelativeExportUrl = (url) =>
+    typeof url === "string" && url.startsWith("/api/export/") && !url.startsWith("//");
+  const rawInvUrl = isSafeRelativeExportUrl(csvExport.inventory_url) ? csvExport.inventory_url : "";
+  const rawSalesUrl = isSafeRelativeExportUrl(csvExport.sales_url) ? csvExport.sales_url : "";
   const invUrl = rawInvUrl ? escapedUserText(rawInvUrl) : "";
   const salesUrl = rawSalesUrl ? escapedUserText(rawSalesUrl) : "";
 
