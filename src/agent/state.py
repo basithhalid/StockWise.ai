@@ -76,6 +76,10 @@ class RestockState(BaseModel):
 
     # 2. Analytics & Sourcing Outputs
     deficits: List[Dict[str, Any]] = Field(default_factory=list)
+    overstock_items: List[Dict[str, Any]] = Field(default_factory=list)
+    demand_trends: List[Dict[str, Any]] = Field(default_factory=list)
+    expiry_alerts: List[Dict[str, Any]] = Field(default_factory=list)
+    profitability_report: List[Dict[str, Any]] = Field(default_factory=list)
     supplier_quotes: List[Dict[str, Any]] = Field(default_factory=list)
     supplier_pdf_terms: List[str] = Field(default_factory=list)
 

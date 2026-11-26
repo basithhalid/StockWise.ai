@@ -1,12 +1,14 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage, HumanMessage
 from agent.tools import ALL_AGENT_TOOLS
 from agent.prompts import SYSTEM_ORCHESTRATOR_PROMPT
-from torch.cuda import temperature
 
-load_dotenv()
+_SRC_DIR = Path(__file__).resolve().parent
+load_dotenv(_SRC_DIR.parent / ".env")
+load_dotenv(_SRC_DIR / ".env")
 
 def get_gemini_agent():
     """

@@ -51,5 +51,5 @@ def generate_purchase_order_document(
         "items": items,
         "rationale": rationale,
         "markdown_report": markdown_content,
-        "status": "APPROVED"
+        "status": "PENDING_APPROVAL"
     }

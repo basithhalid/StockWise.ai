@@ -1,6 +1,7 @@
 """
 src/forecasting/analyzer.py
-Deterministic Sales Velocity, ABC Analysis, and 7-Day Deficit Calculator.
+Deterministic Sales Velocity, ABC Analysis, 7/30-Day Deficit Calculator, Overstock Detection,
+Demand Trend & Spike Intelligence, Expiry & Waste Management, and Profit & Pricing Intelligence.
 """
 
 from typing import List, Dict, Any, Optional
@@ -52,9 +53,12 @@ def compute_sales_velocity(
     grouped = recent_sales.groupby(group_cols).agg(
         total_units_sold=('units_sold', 'sum'),
         total_revenue_lkr=('total_revenue_lkr', 'sum'),
-        active_days=('parsed_date', 'nunique')
+        active_days=('parsed_date', 'nunique'),
+        daily_std=('units_sold', 'std'),
+        max_daily_units=('units_sold', 'max')
     ).reset_index()
 
+    grouped['daily_std'] = grouped['daily_std'].fillna(0.0).round(2)
     # Velocity = units sold / effective observed window
     grouped['daily_velocity'] = (grouped['total_units_sold'] / effective_window).round(2)
     return grouped
@@ -122,6 +126,7 @@ def calculate_inventory_deficits(
                 "daily_velocity": float(velocity),
                 "days_left": float(days_left),
                 "projected_7d_demand": float(round(projected_demand, 1)),
+                "horizon_days": int(horizon_days),
                 "units_needed": int(net_needed),
                 "unit_cost_lkr": float(unit_cost),
                 "estimated_cost_lkr": float(round(net_needed * unit_cost, 2)),
@@ -132,3 +137,343 @@ def calculate_inventory_deficits(
     # Sort by urgency and ABC tier
     deficits.sort(key=lambda x: (x['days_left'], 0 if x['abc_tier'] == 'A' else 1))
     return deficits
+
+
+def detect_overstock_items(
+    inventory_df: pd.DataFrame,
+    sales_df: pd.DataFrame,
+    horizon_days: int = 7
+) -> List[Dict[str, Any]]:
+    """
+    Identifies overstocked and slow-moving products tying up working capital.
+    Flags items where current_stock exceeds (min_safety_stock + 2 * projected_demand) or days_of_supply >= 21.
+    """
+    velocity_df = compute_sales_velocity(sales_df, inventory_df=inventory_df)
+    abc_df = classify_abc_inventory(velocity_df)
+    merged = pd.merge(inventory_df, abc_df[['sku_id', 'daily_velocity', 'abc_tier']], on='sku_id', how='left')
+    merged['daily_velocity'] = merged['daily_velocity'].fillna(0.2)
+    merged['abc_tier'] = merged['abc_tier'].fillna('C')
+
+    overstocked = []
+    for _, row in merged.iterrows():
+        current_stock = int(row['current_stock'])
+        safety_stock = int(row['min_safety_stock'])
+        velocity = float(row['daily_velocity'])
+        unit_cost = float(row['unit_cost_lkr'])
+
+        projected_demand = velocity * horizon_days
+        optimal_ceiling = safety_stock + max(projected_demand * 1.5, 4.0)
+        days_supply = round(current_stock / velocity, 1) if velocity > 0 else 999.0
+
+        if current_stock > safety_stock and (current_stock > optimal_ceiling or days_supply >= 21.0):
+            excess_units = max(1, int(current_stock - np.ceil(safety_stock + projected_demand)))
+            tied_capital = round(excess_units * unit_cost, 2)
+            overstocked.append({
+                "sku_id": str(row['sku_id']),
+                "product_name": str(row['product_name']),
+                "category": str(row['category']),
+                "current_stock": current_stock,
+                "min_safety_stock": safety_stock,
+                "daily_velocity": velocity,
+                "days_of_supply": float(days_supply),
+                "excess_units": excess_units,
+                "tied_up_capital_lkr": float(tied_capital),
+                "abc_tier": str(row['abc_tier']),
+                "status": "OVERSTOCKED (Slow-Moving)" if velocity < 1.0 else "OVERSTOCKED",
+                "recommendation": f"Pause restocking for {int(min(30, days_supply))} days; free up LKR {tied_capital:,.2f} cash."
+            })
+
+    overstocked.sort(key=lambda x: x["tied_up_capital_lkr"], reverse=True)
+    return overstocked
+
+
+def analyze_demand_trends_and_market_intelligence(
+    inventory_df: pd.DataFrame,
+    sales_df: pd.DataFrame,
+    horizon_days: int = 7
+) -> List[Dict[str, Any]]:
+    """
+    Analyzes historical sales patterns, week-over-week demand trends (increasing/decreasing),
+    7-day and 30-day forecasts, unusual sales spikes (z-score / peak detection), and seasonal signals.
+    """
+    df = sales_df.copy()
+    date_col = 'sale_date' if 'sale_date' in df.columns else 'date' if 'date' in df.columns else None
+    if date_col is None or df.empty:
+        return []
+
+    df['parsed_date'] = pd.to_datetime(df[date_col])
+    max_date = df['parsed_date'].max()
+
+    # Recent 7 days vs Previous 7 days
+    w1_cutoff = max_date - pd.Timedelta(days=6)
+    w2_cutoff = max_date - pd.Timedelta(days=13)
+
+    recent_7d = df[df['parsed_date'] >= w1_cutoff]
+    prev_7d = df[(df['parsed_date'] >= w2_cutoff) & (df['parsed_date'] < w1_cutoff)]
+
+    r_agg = recent_7d.groupby('sku_id')['units_sold'].sum().to_dict()
+    p_agg = prev_7d.groupby('sku_id')['units_sold'].sum().to_dict()
+    stats_df = df.groupby('sku_id').agg(
+        mean_daily=('units_sold', 'mean'),
+        std_daily=('units_sold', 'std'),
+        max_daily=('units_sold', 'max')
+    ).reset_index()
+    stats_map = stats_df.set_index('sku_id').to_dict(orient='index')
+
+    trends = []
+    for _, row in inventory_df.iterrows():
+        sku = str(row['sku_id'])
+        name = str(row['product_name'])
+        cat = str(row['category'])
+        cur_stock = int(row['current_stock'])
+
+        recent_units = float(r_agg.get(sku, 0.0))
+        prev_units = float(p_agg.get(sku, 0.0))
+
+        if prev_units > 0:
+            wow_change_pct = round(((recent_units - prev_units) / prev_units) * 100.0, 1)
+        elif recent_units > 0:
+            wow_change_pct = 100.0
+        else:
+            wow_change_pct = 0.0
+
+        s_info = stats_map.get(sku, {"mean_daily": 0.0, "std_daily": 0.0, "max_daily": 0.0})
+        mean_d = float(s_info["mean_daily"] or 0.0)
+        std_d = float(s_info["std_daily"] or 0.0)
+        max_d = float(s_info["max_daily"] or 0.0)
+
+        # Trend direction
+        if wow_change_pct >= 12.0:
+            trend_dir = "INCREASING"
+        elif wow_change_pct <= -12.0:
+            trend_dir = "DECREASING"
+        else:
+            trend_dir = "STABLE"
+
+        # Unusual sales spike detection (max day exceeds mean + 1.8 * std and >= 4 units)
+        has_spike = bool(std_d > 0 and max_d >= (mean_d + 1.8 * std_d) and max_d >= 4)
+        spike_note = f"Unusual sales surge detected (peak {int(max_d)} units/day vs {mean_d:.1f} avg)" if has_spike else "Normal daily variance"
+
+        # Trend-adjusted daily velocity
+        trend_multiplier = max(0.75, min(1.35, 1.0 + (wow_change_pct / 200.0)))
+        adj_velocity = round((recent_units / 7.0) * trend_multiplier, 2) if recent_units > 0 else round(mean_d, 2)
+
+        forecast_7d = int(np.ceil(adj_velocity * 7))
+        forecast_30d = int(np.ceil(adj_velocity * 30))
+        forecast_horizon = int(np.ceil(adj_velocity * horizon_days))
+        rec_purchase_qty = max(0, int(np.ceil(row['min_safety_stock'] + forecast_horizon - cur_stock)))
+
+        # Seasonal / Category demand tag
+        seasonal_tag = "High Festival/Staple Demand" if cat in ("Staples", "Grains", "Dairy") and wow_change_pct >= 10 else "Steady Year-Round"
+
+        if trend_dir == "INCREASING":
+            insight = (
+                f"{name} sales increased by {wow_change_pct:+.1f}% vs previous week. "
+                f"Recommend ordering {rec_purchase_qty} units for the next {horizon_days} days."
+            )
+        elif trend_dir == "DECREASING":
+            insight = (
+                f"{name} sales decreased by {wow_change_pct:.1f}% vs previous week. "
+                f"Trim reorder quantity to {rec_purchase_qty} units to avoid overstock."
+            )
+        else:
+            insight = f"{name} demand is stable ({adj_velocity:.1f} units/day); recommended purchase: {rec_purchase_qty} units."
+
+        trends.append({
+            "sku_id": sku,
+            "product_name": name,
+            "category": cat,
+            "prev_7d_units": int(prev_units),
+            "recent_7d_units": int(recent_units),
+            "wow_change_pct": float(wow_change_pct),
+            "trend_direction": trend_dir,
+            "forecast_7d_units": forecast_7d,
+            "forecast_30d_units": forecast_30d,
+            "forecast_horizon_units": forecast_horizon,
+            "recommended_purchase_qty": rec_purchase_qty,
+            "unusual_spike_detected": has_spike,
+            "anomaly_note": spike_note,
+            "seasonal_signal": seasonal_tag,
+            "agent_insight": insight
+        })
+
+    trends.sort(key=lambda x: abs(x["wow_change_pct"]), reverse=True)
+    return trends
+
+
+def analyze_expiry_and_waste_risk(
+    inventory_df: pd.DataFrame,
+    sales_df: Optional[pd.DataFrame] = None,
+    reference_date: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Tracks product expiry dates, generates 7-day / 3-day / 1-day / EXPIRED alerts,
+    estimates financial loss (LKR) from unsold expiring stock, recommends markdown discounts,
+    and suggests promotional bundles with high-velocity Tier-A staples.
+    """
+    if 'expiry_date' not in inventory_df.columns:
+        return []
+
+    # Determine reference 'today' date from latest sales timestamp or explicit parameter
+    if reference_date:
+        ref_dt = pd.to_datetime(reference_date)
+    elif sales_df is not None and not sales_df.empty:
+        date_col = 'sale_date' if 'sale_date' in sales_df.columns else 'date' if 'date' in sales_df.columns else None
+        ref_dt = pd.to_datetime(sales_df[date_col]).max() if date_col else pd.Timestamp.now().normalize()
+    else:
+        ref_dt = pd.Timestamp.now().normalize()
+
+    velocity_map = {}
+    if sales_df is not None and not sales_df.empty:
+        vel_df = compute_sales_velocity(sales_df, inventory_df=inventory_df)
+        velocity_map = vel_df.set_index('sku_id')['daily_velocity'].to_dict()
+
+    alerts = []
+    for _, row in inventory_df.iterrows():
+        exp_raw = row.get('expiry_date')
+        if pd.isna(exp_raw) or not str(exp_raw).strip():
+            continue
+
+        exp_dt = pd.to_datetime(str(exp_raw))
+        days_to_expiry = int((exp_dt - ref_dt).days)
+        sku = str(row['sku_id'])
+        name = str(row['product_name'])
+        cat = str(row['category'])
+        cur_stock = int(row['current_stock'])
+        unit_cost = float(row['unit_cost_lkr'])
+        sell_price = float(row['selling_price_lkr'])
+        velocity = float(velocity_map.get(sku, 0.5))
+
+        # Flag items expiring within 14 days or already expired
+        if days_to_expiry <= 14:
+            if days_to_expiry <= 0:
+                alert_tier = "EXPIRED (Write-Off)"
+                discount_pct = 100
+                expected_unsold = cur_stock
+            elif days_to_expiry <= 1:
+                alert_tier = "1-DAY CRITICAL ALERT"
+                discount_pct = 30
+                expected_unsold = max(1, int(np.ceil(cur_stock - velocity * 1)))
+            elif days_to_expiry <= 3:
+                alert_tier = "3-DAY HIGH ALERT"
+                discount_pct = 20
+                expected_unsold = max(1, int(np.ceil(cur_stock - velocity * 3)))
+            elif days_to_expiry <= 7:
+                alert_tier = "7-DAY WARNING ALERT"
+                discount_pct = 10
+                expected_unsold = max(1, int(np.ceil(cur_stock - velocity * min(7, max(1, days_to_expiry)))))
+            else:
+                alert_tier = "14-DAY WATCH"
+                discount_pct = 5
+                expected_unsold = max(0, int(np.ceil(cur_stock - velocity * days_to_expiry)))
+
+            estimated_loss_lkr = round(expected_unsold * unit_cost, 2)
+            discounted_price = round(sell_price * (1.0 - discount_pct / 100.0), 2) if discount_pct < 100 else 0.0
+
+            # Suggest promotional bundle pairing with a fast-moving staple
+            bundle_partner = "Ceylonta Black Tea 200g" if cat in ("Dairy", "Snacks") else "Keeri Samba Rice 5kg" if cat == "Groceries" else "White Sugar 1kg"
+            bundle_suggestion = (
+                f"Remove {cur_stock} expired units from shelf immediately."
+                if days_to_expiry <= 0
+                else f"Bundle {name} + {bundle_partner} with a {discount_pct}% combo discount (LKR {discounted_price:,.2f}/unit)."
+            )
+
+            agent_msg = (
+                f"Your {name} stock has {cur_stock} units expired ({abs(days_to_expiry)}d ago). Estimated waste loss: LKR {estimated_loss_lkr:,.2f}."
+                if days_to_expiry <= 0
+                else f"Your {name} stock has {cur_stock} units expiring within {days_to_expiry} days. "
+                     f"I recommend a {discount_pct}% promotional discount (to LKR {discounted_price:,.2f}) to prevent LKR {estimated_loss_lkr:,.2f} in expired stock losses."
+            )
+
+            alerts.append({
+                "sku_id": sku,
+                "product_name": name,
+                "category": cat,
+                "current_stock": cur_stock,
+                "expiry_date": str(exp_raw),
+                "days_to_expiry": days_to_expiry,
+                "alert_level": alert_tier,
+                "recommended_discount_pct": int(discount_pct),
+                "discounted_price_lkr": float(discounted_price),
+                "at_risk_units": int(expected_unsold),
+                "estimated_loss_lkr": float(estimated_loss_lkr),
+                "promotional_bundle": bundle_suggestion,
+                "agent_recommendation": agent_msg
+            })
+
+    alerts.sort(key=lambda x: x["days_to_expiry"])
+    return alerts
+
+
+def analyze_profitability_and_pricing(
+    inventory_df: pd.DataFrame,
+    sales_df: Optional[pd.DataFrame] = None,
+    target_margin_pct: float = 15.0
+) -> List[Dict[str, Any]]:
+    """
+    Calculates individual product profit margins, identifies low-profitability products (<10% margin),
+    analyzes purchase cost vs selling price, recommends suitable selling prices, identifies
+    profitable product combinations, and estimates the effect of a 5% promotional discount on profit.
+    """
+    velocity_map = {}
+    if sales_df is not None and not sales_df.empty:
+        vel_df = compute_sales_velocity(sales_df, inventory_df=inventory_df)
+        velocity_map = vel_df.set_index('sku_id')['daily_velocity'].to_dict()
+
+    report = []
+    for _, row in inventory_df.iterrows():
+        sku = str(row['sku_id'])
+        name = str(row['product_name'])
+        cat = str(row['category'])
+        cost = float(row['unit_cost_lkr'])
+        price = float(row['selling_price_lkr'])
+        velocity = float(velocity_map.get(sku, 0.5))
+
+        unit_profit = round(price - cost, 2)
+        margin_pct = round((unit_profit / price) * 100.0, 2) if price > 0 else 0.0
+        weekly_profit_lkr = round(unit_profit * velocity * 7.0, 2)
+
+        is_low_margin = margin_pct < 10.0
+        # Recommended selling price to achieve at least target_margin_pct (15%) or preserve current healthy price
+        rec_price = round(cost / (1.0 - (target_margin_pct / 100.0)), 2) if is_low_margin else price
+
+        # Effect of a 5% promotional discount on unit profit & margin
+        disc_5_price = round(price * 0.95, 2)
+        disc_5_unit_profit = round(disc_5_price - cost, 2)
+        disc_5_margin_pct = round((disc_5_unit_profit / disc_5_price) * 100.0, 2) if disc_5_price > 0 else 0.0
+
+        # Profitable combo recommendation
+        combo_partner = "Anchor Full Cream Milk Powder 400g" if cat in ("Beverages", "Snacks") else "Mysore Dhal 1kg" if cat in ("Grains", "Staples") else "Munchee Super Cream Cracker 500g"
+        priority_tier = "HIGH PRIORITY (High Weekly Profit)" if weekly_profit_lkr >= 1500 else "REPRICE NEEDED (Low Margin)" if is_low_margin else "STANDARD"
+
+        if is_low_margin:
+            advice = (
+                f"Your product ({name}) has a profit margin of only {margin_pct:.1f}%. "
+                f"Based on its purchasing cost of LKR {cost:,.2f}, I recommend reviewing its selling price to LKR {rec_price:,.2f} ({target_margin_pct:.0f}% target margin)."
+            )
+        else:
+            advice = (
+                f"{name} earns a healthy {margin_pct:.1f}% margin (LKR {unit_profit:,.2f}/unit; LKR {weekly_profit_lkr:,.2f}/week). "
+                f"Prioritize restock and pair with {combo_partner}."
+            )
+
+        report.append({
+            "sku_id": sku,
+            "product_name": name,
+            "category": cat,
+            "unit_cost_lkr": cost,
+            "selling_price_lkr": price,
+            "unit_profit_lkr": unit_profit,
+            "profit_margin_pct": margin_pct,
+            "weekly_profit_contribution_lkr": weekly_profit_lkr,
+            "is_low_profitability": is_low_margin,
+            "recommended_selling_price_lkr": rec_price,
+            "profit_after_5pct_discount_lkr": disc_5_unit_profit,
+            "margin_after_5pct_discount_pct": disc_5_margin_pct,
+            "profitable_combo_pairing": f"{name} + {combo_partner}",
+            "priority_recommendation": priority_tier,
+            "agent_pricing_advice": advice
+        })
+
+    report.sort(key=lambda x: (not x["is_low_profitability"], -x["weekly_profit_contribution_lkr"]))
+    return report

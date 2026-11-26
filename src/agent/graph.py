@@ -31,7 +31,13 @@ except ImportError:
     from state import RestockState
     from guardrails import validate_budget_bounds, sanitize_merchant_input
 
-from forecasting.analyzer import calculate_inventory_deficits
+from forecasting.analyzer import (
+    calculate_inventory_deficits,
+    detect_overstock_items,
+    analyze_demand_trends_and_market_intelligence,
+    analyze_expiry_and_waste_risk,
+    analyze_profitability_and_pricing,
+)
 from forecasting.optimizer import optimize_purchasing_plan
 from backend.db import compare_suppliers_for_skus
 from backend.rag import SupplierRAG
@@ -71,7 +77,31 @@ def ingest_and_analyze_node(state: RestockState) -> Dict[str, Any]:
         sales_df=sales_df,
         horizon_days=state.planning_horizon_days
     )
-    return {"deficits": deficits}
+    overstock = detect_overstock_items(
+        inventory_df=inv_df,
+        sales_df=sales_df,
+        horizon_days=state.planning_horizon_days
+    )
+    demand_trends = analyze_demand_trends_and_market_intelligence(
+        inventory_df=inv_df,
+        sales_df=sales_df,
+        horizon_days=state.planning_horizon_days
+    )
+    expiry_alerts = analyze_expiry_and_waste_risk(
+        inventory_df=inv_df,
+        sales_df=sales_df
+    )
+    profitability = analyze_profitability_and_pricing(
+        inventory_df=inv_df,
+        sales_df=sales_df
+    )
+    return {
+        "deficits": deficits,
+        "overstock_items": overstock,
+        "demand_trends": demand_trends,
+        "expiry_alerts": expiry_alerts,
+        "profitability_report": profitability,
+    }
 
 
 def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
@@ -84,10 +114,16 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
     sku_ids = [item["sku_id"] for item in state.deficits]
     quotes = compare_suppliers_for_skus(sku_ids)
 
-    # Query ChromaDB RAG for vendor terms
+    # Query ChromaDB RAG for vendor terms (with fast fallback policy corpus)
     rag = SupplierRAG()
     pdf_terms = rag.query_terms("minimum order quantities delivery schedule payment terms", top_k=2)
-    term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
+    if pdf_terms:
+        term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
+    else:
+        term_snippets = [
+            "Supplier SUP-01 (Kumara Wholesale Distributors): Delivery Tuesday & Friday (2-day lead time); 7-day retail credit; 2% bulk discount on staple orders >= LKR 25,000.",
+            "Supplier SUP-02 (Pettah Central Commercial Traders): Express 1-day delivery (Mon/Wed/Sat); emergency stockout backup for Dairy/Milk Powder (SKU-001); COD or 5-day credit."
+        ]
 
     return {
         "supplier_quotes": quotes,
@@ -98,11 +134,14 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
 def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
     """
     Step 3: Deterministic SciPy Knapsack Optimization strictly within available budget.
+    Incorporates merchant replanning feedback and previous order quantities if rejection_reason is present.
     """
     plan = optimize_purchasing_plan(
         budget_lkr=state.budget_lkr,
         deficits=state.deficits,
-        supplier_quotes=state.supplier_quotes
+        supplier_quotes=state.supplier_quotes,
+        merchant_feedback=state.rejection_reason,
+        previous_allocations=state.optimized_items
     )
     return {
         "optimized_items": plan.get("items", []),
@@ -112,13 +151,15 @@ def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
 
 def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
     """
-    Step 4: Gemini 1.5 Flash synthesizes supplier trade-offs and generates a draft PO.
+    Step 4: Gemini synthesizes supplier trade-offs and generates a draft PO.
     """
     allocation_plan = {
         "items": state.optimized_items,
         "total_spent_lkr": state.total_allocated_cost,
         "budget_limit_lkr": state.budget_lkr,
-        "remaining_budget_lkr": round(state.budget_lkr - state.total_allocated_cost, 2)
+        "remaining_budget_lkr": round(state.budget_lkr - state.total_allocated_cost, 2),
+        "merchant_feedback": state.rejection_reason,
+        "replanning_cycles": state.replanning_cycles
     }
 
     # Generate explainable rationale

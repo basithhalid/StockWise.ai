@@ -32,3 +32,7 @@ stockwise.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Worktrees & SDD Scratch
+.worktrees/
+.superpowers/

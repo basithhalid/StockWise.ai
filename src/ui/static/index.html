@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockWise AI — Smart Shop Assistant</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+    body { font-family: 'Inter', sans-serif; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #f8fafc; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col">
+
+  <!-- Clean, Friendly Top Header -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+    <div class="max-w-7xl mx-auto px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center shadow-sm">
+          <i data-lucide="store" class="w-5 h-5 text-white"></i>
+        </div>
+        <div>
+          <h1 class="text-lg font-bold text-slate-900">StockWise AI</h1>
+          <p class="text-xs text-slate-500">Smart Restocking, Expiry Alerts &amp; Profit Assistant for Your Shop</p>
+        </div>
+      </div>
+
+      <!-- Simple 3-Step Order Progress + Chat Button -->
+      <div class="flex items-center gap-3">
+        <div class="hidden sm:flex items-center gap-2 bg-slate-100 px-3.5 py-1.5 rounded-full text-xs font-medium text-slate-600">
+          <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
+          <span id="status-label">Step 2 of 3: Waiting for Your Approval</span>
+        </div>
+        <button onclick="switchTab('tab-chat')" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition">
+          <i data-lucide="message-circle" class="w-4 h-4"></i>
+          <span>Ask AI Assistant</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="max-w-7xl w-full mx-auto px-6 py-6 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+    <!-- Left Sidebar: Simple Shop Settings (3 cols) -->
+    <aside class="lg:col-span-3 space-y-4">
+      <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-5">
+        <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+          <i data-lucide="wallet" class="w-4 h-4 text-blue-600"></i>
+          <span>Your Purchasing Budget</span>
+        </h2>
+
+        <!-- Budget Input -->
+        <div>
+          <label class="block text-xs font-medium text-slate-600 mb-1.5">Cash Available to Spend (LKR)</label>
+          <div class="relative">
+            <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-xs font-bold text-slate-400">LKR</span>
+            <input id="input-budget" type="number" step="1000" value="30000"
+              class="w-full pl-11 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-bold text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+          </div>
+          <div class="flex flex-wrap gap-1.5 mt-2">
+            <button type="button" onclick="setBudget(15000)" class="px-2.5 py-1 text-xs rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium">15,000</button>
+            <button type="button" onclick="setBudget(30000)" class="px-2.5 py-1 text-xs rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold border border-blue-200">30,000</button>
+            <button type="button" onclick="setBudget(50000)" class="px-2.5 py-1 text-xs rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium">50,000</button>
+          </div>
+        </div>
+
+        <!-- Planning Days Slider -->
+        <div>
+          <div class="flex justify-between text-xs mb-1.5">
+            <label class="font-medium text-slate-600">Plan Stock For Next</label>
+            <span class="font-bold text-blue-600"><span id="horizon-val">7</span> Days</span>
+          </div>
+          <input id="input-horizon" type="range" min="3" max="30" value="7"
+            oninput="document.getElementById('horizon-val').innerText = this.value"
+            class="w-full accent-blue-600 cursor-pointer" />
+          <div class="flex justify-between text-[11px] text-slate-400 mt-0.5">
+            <span>3 Days</span>
+            <span>1 Week</span>
+            <span>1 Month</span>
+          </div>
+        </div>
+
+        <hr class="border-slate-100" />
+
+        <!-- Store Records -->
+        <div class="space-y-3">
+          <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+            <i data-lucide="file-spreadsheet" class="w-4 h-4 text-emerald-600"></i>
+            <span>Shop Records</span>
+          </h2>
+
+          <label class="flex items-center gap-2.5 cursor-pointer bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <input id="input-sample" type="checkbox" checked onchange="toggleUploaders()" class="w-4 h-4 accent-blue-600 rounded" />
+            <div class="text-xs">
+              <div class="font-semibold text-slate-800">Use sample grocery shop data</div>
+              <div class="text-slate-500 text-[11px]">12 products &amp; 30 days of sales</div>
+            </div>
+          </label>
+
+          <div id="custom-uploaders" class="space-y-2.5 hidden">
+            <div>
+              <label class="block text-xs text-slate-600 mb-1">Upload Current Stock (CSV)</label>
+              <input id="file-inventory" type="file" accept=".csv" class="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs text-slate-600 mb-1">Upload Past Sales (CSV)</label>
+              <input id="file-sales" type="file" accept=".csv" class="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Run Button -->
+        <button id="btn-run" onclick="runAnalysis()"
+          class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition">
+          <i data-lucide="sparkles" class="w-4 h-4"></i>
+          <span>Create My Shopping Plan</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Right Main Content (9 cols) -->
+    <main class="lg:col-span-9 space-y-5">
+
+      <!-- Alert Banner (Only shows when needed) -->
+      <div id="guardrail-banner" class="hidden rounded-2xl bg-rose-50 border border-rose-200 p-4 flex items-start gap-3">
+        <i data-lucide="alert-circle" class="w-5 h-5 text-rose-600 shrink-0 mt-0.5"></i>
+        <div class="text-xs space-y-1">
+          <div class="font-bold text-rose-900 text-sm" id="guardrail-title">Notice</div>
+          <p class="text-rose-700" id="guardrail-msg"></p>
+        </div>
+      </div>
+
+      <!-- 4 Clean, Easy-to-Read Summary Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>Order Total vs. Budget</span>
+            <i data-lucide="shopping-bag" class="w-4 h-4 text-emerald-600"></i>
+          </div>
+          <div id="kpi-spent" class="text-xl font-extrabold text-slate-900 mt-1">—</div>
+          <div id="kpi-remaining" class="text-xs text-emerald-600 font-medium mt-0.5">Within your budget</div>
+        </div>
+
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>Items Running Low</span>
+            <i data-lucide="package-minus" class="w-4 h-4 text-blue-600"></i>
+          </div>
+          <div id="kpi-deficits" class="text-xl font-extrabold text-slate-900 mt-1">—</div>
+          <div id="kpi-critical" class="text-xs text-rose-600 font-medium mt-0.5">Need restocking soon</div>
+        </div>
+
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>Expiring Soon</span>
+            <i data-lucide="clock" class="w-4 h-4 text-orange-500"></i>
+          </div>
+          <div id="kpi-expiry" class="text-xl font-extrabold text-slate-900 mt-1">—</div>
+          <div id="kpi-expiry-sub" class="text-xs text-orange-600 font-medium mt-0.5">Put on discount sale</div>
+        </div>
+
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>Low-Profit Products</span>
+            <i data-lucide="trending-up" class="w-4 h-4 text-purple-600"></i>
+          </div>
+          <div id="kpi-lowmargin" class="text-xl font-extrabold text-slate-900 mt-1">—</div>
+          <div class="text-xs text-purple-600 font-medium mt-0.5">Review selling prices</div>
+        </div>
+      </div>
+
+      <!-- 5 Simple, Plain-English Navigation Tabs -->
+      <div class="bg-white p-1.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap gap-1">
+        <button onclick="switchTab('tab-po')" id="btn-tab-po" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-bold bg-blue-600 text-white flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="shopping-cart" class="w-4 h-4"></i>
+          <span>1. Next Order</span>
+        </button>
+        <button onclick="switchTab('tab-chat')" id="btn-tab-chat" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="message-circle" class="w-4 h-4 text-blue-600"></i>
+          <span>2. AI Chatbot</span>
+        </button>
+        <button onclick="switchTab('tab-inv')" id="btn-tab-inv" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="boxes" class="w-4 h-4 text-emerald-600"></i>
+          <span>3. Stock &amp; Demand</span>
+        </button>
+        <button onclick="switchTab('tab-exp')" id="btn-tab-exp" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="calendar-clock" class="w-4 h-4 text-orange-500"></i>
+          <span>4. Expiry &amp; Discounts</span>
+        </button>
+        <button onclick="switchTab('tab-prof')" id="btn-tab-prof" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="coins" class="w-4 h-4 text-purple-600"></i>
+          <span>5. Profit &amp; Prices</span>
+        </button>
+      </div>
+
+      <!-- TAB 1: NEXT ORDER (SIMPLE SHOPPING LIST & APPROVAL) -->
+      <section id="tab-po" class="tab-panel space-y-5">
+        <!-- Friendly AI Summary Box -->
+        <div class="bg-blue-50 border border-blue-200 rounded-2xl p-5 flex items-start gap-3.5">
+          <div class="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center shrink-0">
+            <i data-lucide="sparkles" class="w-5 h-5 text-white"></i>
+          </div>
+          <div class="space-y-1 flex-1">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold uppercase tracking-wide text-blue-900">AI Assistant Summary</span>
+              <span id="po-status-pill" class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">Waiting for Approval</span>
+            </div>
+            <p id="rationale-text" class="text-sm text-slate-700 leading-relaxed">Click "Create My Shopping Plan" on the left to build your order.</p>
+          </div>
+        </div>
+
+        <!-- Simple Budget Progress Bar -->
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
+          <div class="flex justify-between text-xs">
+            <span class="font-semibold text-slate-700">Budget Used</span>
+            <span id="budget-bar-label" class="font-bold text-emerald-700">LKR 0 / LKR 30,000</span>
+          </div>
+          <div class="w-full h-3 bg-slate-100 rounded-full overflow-hidden">
+            <div id="budget-bar-fill" class="h-full bg-emerald-500 transition-all duration-500" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <!-- Recommended Shopping List Table -->
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-900">Recommended Shopping List</h3>
+            <span id="po-id-label" class="text-xs text-slate-400">Draft Order</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4">Supplier</th>
+                  <th class="py-3 px-4 text-right">Quantity to Buy</th>
+                  <th class="py-3 px-4 text-right">Unit Price</th>
+                  <th class="py-3 px-4 text-right">Total Cost</th>
+                </tr>
+              </thead>
+              <tbody id="po-table-body" class="divide-y divide-slate-100">
+                <tr><td colspan="5" class="py-8 text-center text-slate-400">No shopping list created yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Simple Approve or Change Controls -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between space-y-4">
+            <div>
+              <h4 class="text-sm font-bold text-slate-900">Happy with this order?</h4>
+              <p class="text-xs text-slate-500 mt-1">Nothing is ordered without your approval. Click below to confirm and download your purchase order.</p>
+            </div>
+            <div class="space-y-2.5">
+              <button id="btn-approve" onclick="submitDecision(true)"
+                class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition">
+                <i data-lucide="check-circle" class="w-4 h-4"></i>
+                <span>Approve Order</span>
+              </button>
+              <div id="download-actions" class="hidden grid grid-cols-2 gap-2 pt-1">
+                <button onclick="downloadPO('md')" class="py-2 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                  <span>Download Report</span>
+                </button>
+                <button onclick="downloadPO('json')" class="py-2 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5">
+                  <i data-lucide="file-code" class="w-3.5 h-3.5"></i>
+                  <span>Download JSON</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between space-y-3">
+            <div>
+              <h4 class="text-sm font-bold text-slate-900">Want to change something?</h4>
+              <p class="text-xs text-slate-500 mt-1">Tell the assistant what you want to adjust and it will recalculate your order:</p>
+            </div>
+            <div class="space-y-2">
+              <input id="input-replan-note" type="text" placeholder="e.g. Add more Mysore Dhal, reduce Wheat Flour"
+                class="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+              <button id="btn-replan" onclick="submitDecision(false)"
+                class="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs flex items-center justify-center gap-2 transition">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>Update My Order</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: AI CHATBOT -->
+      <section id="tab-chat" class="tab-panel hidden">
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden flex flex-col h-[540px]">
+          <div class="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+            <div class="flex items-center gap-2.5">
+              <div class="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center">
+                <i data-lucide="bot" class="w-4 h-4 text-white"></i>
+              </div>
+              <div>
+                <h3 class="text-sm font-bold text-slate-900">Ask Your StockWise AI Assistant</h3>
+                <p class="text-xs text-slate-500">Ask questions in plain English about your stock, expiring items, sales, or profit</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Easy 1-Click Question Buttons -->
+          <div class="px-5 py-2.5 bg-white border-b border-slate-100 flex flex-wrap items-center gap-2">
+            <span class="text-xs text-slate-400">Quick questions:</span>
+            <button type="button" onclick="sendQuickChat('Which items are expiring soon and what discount should I give?')" class="px-3 py-1.5 rounded-full bg-orange-50 hover:bg-orange-100 text-xs font-medium text-orange-700 border border-orange-200 transition">⏳ Expiring items &amp; discounts</button>
+            <button type="button" onclick="sendQuickChat('Why did you change the supplier for Anchor Milk Powder?')" class="px-3 py-1.5 rounded-full bg-blue-50 hover:bg-blue-100 text-xs font-medium text-blue-700 border border-blue-200 transition">🚚 Why switch milk supplier?</button>
+            <button type="button" onclick="sendQuickChat('Which products have low profit margins and what price do you suggest?')" class="px-3 py-1.5 rounded-full bg-purple-50 hover:bg-purple-100 text-xs font-medium text-purple-700 border border-purple-200 transition">💰 Low-profit products</button>
+            <button type="button" onclick="sendQuickChat('Which products are selling faster this week and what is the demand forecast?')" class="px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-xs font-medium text-emerald-700 border border-emerald-200 transition">📈 Fastest-selling items</button>
+          </div>
+
+          <!-- Chat Feed -->
+          <div id="chat-messages" class="flex-1 p-5 overflow-y-auto space-y-3.5 text-xs bg-slate-50/50">
+            <div class="flex items-start gap-3">
+              <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
+                <i data-lucide="bot" class="w-4 h-4 text-white"></i>
+              </div>
+              <div class="bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-4 py-3 text-slate-700 max-w-2xl leading-relaxed shadow-sm">
+                Hello! I've checked your shop's stock, expiry dates, sales trends, and profit margins. Click any quick question above or type your own question below!
+              </div>
+            </div>
+          </div>
+
+          <!-- Input Bar -->
+          <form onsubmit="handleChatSubmit(event)" class="p-3.5 bg-white border-t border-slate-200 flex items-center gap-2.5">
+            <input id="chat-input" type="text" placeholder="Type your question here (e.g. Which items are overstocked?)..."
+              class="flex-1 px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+            <button id="btn-chat-send" type="submit"
+              class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 transition">
+              <i data-lucide="send" class="w-3.5 h-3.5"></i>
+              <span>Send</span>
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 3: STOCK & DEMAND -->
+      <section id="tab-inv" class="tab-panel hidden space-y-5">
+        <!-- Low Stock Table -->
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-900">Products Running Low (Need Reordering)</h3>
+            <span class="text-xs text-slate-500">Sorted by most urgent first</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4 text-right">In Stock Now</th>
+                  <th class="py-3 px-4 text-right">Daily Sales</th>
+                  <th class="py-3 px-4 text-right">Days Until Empty</th>
+                  <th class="py-3 px-4 text-right">Suggested Reorder</th>
+                  <th class="py-3 px-4 text-center">Urgency</th>
+                </tr>
+              </thead>
+              <tbody id="deficits-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Demand Forecast & Trends Table -->
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-900">7-Day &amp; 30-Day Customer Demand Forecast</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4 text-right">Sales Trend</th>
+                  <th class="py-3 px-4 text-right">Expected Next 7 Days</th>
+                  <th class="py-3 px-4 text-right">Expected Next 30 Days</th>
+                  <th class="py-3 px-4">What You Should Know</th>
+                </tr>
+              </thead>
+              <tbody id="demand-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Overstocked Items Table -->
+        <div class="bg-white border border-amber-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 bg-amber-50/60 border-b border-amber-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-amber-900">Overstocked &amp; Slow-Moving Products</h3>
+            <span id="overstock-summary-badge" class="text-xs font-semibold text-amber-700"></span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4 text-right">Current Stock</th>
+                  <th class="py-3 px-4 text-right">Extra Units</th>
+                  <th class="py-3 px-4 text-right">Cash Tied Up</th>
+                  <th class="py-3 px-4">Advice</th>
+                </tr>
+              </thead>
+              <tbody id="overstock-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: EXPIRY & DISCOUNTS -->
+      <section id="tab-exp" class="tab-panel hidden space-y-4">
+        <div id="expiry-cards-container" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-900">Products Nearing Expiry &amp; Suggested Discounts</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4">Expiry Date</th>
+                  <th class="py-3 px-4 text-center">Status</th>
+                  <th class="py-3 px-4 text-right">Suggested Discount</th>
+                  <th class="py-3 px-4 text-right">Sale Price</th>
+                  <th class="py-3 px-4 text-right">Loss if Unsold</th>
+                  <th class="py-3 px-4">Promotion Idea</th>
+                </tr>
+              </thead>
+              <tbody id="expiry-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PROFIT & PRICES -->
+      <section id="tab-prof" class="tab-panel hidden space-y-4">
+        <div id="pricing-alerts-container" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <h3 class="text-sm font-bold text-slate-900">Product Profit Margins &amp; Selling Price Advice</h3>
+            <span class="text-xs text-slate-500">Recommended minimum profit: 15%</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                  <th class="py-3 px-4">Product</th>
+                  <th class="py-3 px-4 text-right">Buying Cost</th>
+                  <th class="py-3 px-4 text-right">Your Selling Price</th>
+                  <th class="py-3 px-4 text-right">Profit per Unit</th>
+                  <th class="py-3 px-4 text-right">Profit Margin</th>
+                  <th class="py-3 px-4 text-right">Suggested Price</th>
+                  <th class="py-3 px-4">Good Combo Idea</th>
+                </tr>
+              </thead>
+              <tbody id="profit-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
+</body>
+</html>

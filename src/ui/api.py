@@ -1,0 +1,243 @@
+"""
+src/ui/api.py
+FastAPI Backend & Modern SaaS Web Server for StockWise AI.
+Serves the Tailwind CSS + Chart.js Single-Page Dashboard at '/' and exposes REST endpoints
+for the 7-node LangGraph StateGraph pipeline, HITL approval gate, and guardrail inspection.
+"""
+
+import io
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+import pandas as pd
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# Ensure project root and src are on sys.path
+UI_DIR = Path(__file__).resolve().parent
+SRC_DIR = UI_DIR.parent
+ROOT_DIR = SRC_DIR.parent
+STATIC_DIR = UI_DIR / "static"
+
+for p in [str(SRC_DIR), str(ROOT_DIR)]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, _SHARED_PIPELINE
+from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input
+from src.agent.orchestrator import chat_with_stockwise_agent
+from src.backend.db import init_db, seed_suppliers_from_json
+from src.backend.rag import SupplierRAG
+
+app = FastAPI(
+    title="StockWise AI — Autonomous Retail & Procurement Agent API",
+    version="1.0.0",
+    description="LangGraph 7-Node StateGraph API with SciPy MILP Optimization, ChromaDB RAG, and Human-in-the-Loop Approval Gate."
+)
+
+# Mount static directory
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# Latest analyzed state cache so /api/chat responds instantaneously
+_LAST_ANALYZED_STATE: dict = {}
+
+
+def _ensure_seeded():
+    """Seeds SQLite from sample_suppliers.json if empty."""
+    init_db()
+    suppliers_json = ROOT_DIR / "data" / "sample_suppliers.json"
+    if suppliers_json.exists():
+        seed_suppliers_from_json(str(suppliers_json))
+
+
+class DecisionRequest(BaseModel):
+    thread_id: str = "web_dashboard_session"
+    approved: bool
+    rejection_reason: Optional[str] = None
+
+
+class ChatRequest(BaseModel):
+    thread_id: str = "web_dashboard_session"
+    message: str
+    history: Optional[list] = None
+
+
+@app.get("/", include_in_schema=False)
+def serve_dashboard():
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="Dashboard index.html not found.")
+    return FileResponse(str(index_file))
+
+
+@app.get("/api/health")
+def health_check():
+    _ensure_seeded()
+    has_gemini_key = bool(os.getenv("API_KEY") or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    model_name = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+    return {
+        "status": "ok",
+        "agent": "StockWise Procurement Orchestrator",
+        "graph_nodes": [
+            "analyze_stock",
+            "source_suppliers",
+            "optimize_budget",
+            "reason_and_draft",
+            "human_approval_gate",
+            "export_order",
+            "replan"
+        ],
+        "llm_mode": f"Google Gemini ({model_name})" if has_gemini_key else "Deterministic Fallback Mode",
+        "solver": "SciPy MILP (scipy.optimize.milp)"
+    }
+
+
+@app.post("/api/analyze")
+async def analyze_restock(
+    budget_lkr: float = Form(30000.0),
+    planning_horizon_days: int = Form(7),
+    use_sample_data: bool = Form(True),
+    thread_id: str = Form("web_dashboard_session"),
+    inventory_csv: Optional[UploadFile] = File(None),
+    sales_csv: Optional[UploadFile] = File(None),
+):
+    """
+    Executes the LangGraph StateGraph pipeline up to the human_approval_gate breakpoint.
+    Validates budget guardrails first and returns structured telemetry for all 6 intelligence modules.
+    """
+    _ensure_seeded()
+
+    valid_budget, budget_err = validate_budget_bounds(budget_lkr)
+    if not valid_budget:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "guardrail_triggered": True,
+                "guardrail_type": "BUDGET_BOUNDS",
+                "error_message": budget_err,
+            }
+        )
+
+    try:
+        if inventory_csv is not None and inventory_csv.filename:
+            inv_bytes = await inventory_csv.read()
+            inv_df = pd.read_csv(io.BytesIO(inv_bytes))
+        elif use_sample_data:
+            inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+        else:
+            raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
+
+        if sales_csv is not None and sales_csv.filename:
+            sales_bytes = await sales_csv.read()
+            sales_df = pd.read_csv(io.BytesIO(sales_bytes))
+        elif use_sample_data:
+            sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+        else:
+            raise HTTPException(status_code=400, detail="Please upload a sales CSV or enable sample data.")
+
+        state_output = run_restock_pipeline(
+            budget_lkr=budget_lkr,
+            inventory_records=inv_df.to_dict(orient="records"),
+            sales_records=sales_df.to_dict(orient="records"),
+            thread_id=thread_id,
+            planning_horizon_days=planning_horizon_days
+        )
+        _LAST_ANALYZED_STATE[thread_id] = state_output
+        _LAST_ANALYZED_STATE["latest"] = state_output
+
+        return {
+            "guardrail_triggered": False,
+            "thread_id": thread_id,
+            "current_node": "human_approval_gate",
+            "state": state_output
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Pipeline execution error: {str(e)}")
+
+
+@app.post("/api/decision")
+def process_human_decision(req: DecisionRequest):
+    """
+    Resumes the paused LangGraph thread from human_approval_gate:
+    - If approved=True: routes to export_order_node and marks PO as APPROVED.
+    - If approved=False: validates rejection_reason against prompt-injection guardrails,
+      routes to replan_node (up to max_replanning_cycles=3), and returns the replanned state.
+    """
+    guardrail_warning = None
+    if not req.approved and req.rejection_reason:
+        is_safe, cleaned_or_msg = sanitize_merchant_input(req.rejection_reason)
+        if not is_safe:
+            guardrail_warning = cleaned_or_msg
+
+    try:
+        updated_state = resume_pipeline_with_approval(
+            approved=req.approved,
+            rejection_reason=req.rejection_reason,
+            thread_id=req.thread_id
+        )
+        _LAST_ANALYZED_STATE[req.thread_id] = updated_state
+        _LAST_ANALYZED_STATE["latest"] = updated_state
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to resume thread '{req.thread_id}': {str(e)}")
+
+    cycles = updated_state.get("replanning_cycles", 0)
+    max_cycles = updated_state.get("max_replanning_cycles", 3)
+    is_approved = updated_state.get("is_approved", False)
+
+    if is_approved:
+        current_node = "export_order"
+    elif cycles >= max_cycles:
+        current_node = "end_max_cycles"
+    else:
+        current_node = "human_approval_gate"
+
+    return {
+        "thread_id": req.thread_id,
+        "current_node": current_node,
+        "guardrail_triggered": guardrail_warning is not None,
+        "guardrail_type": "PROMPT_INJECTION" if guardrail_warning else None,
+        "guardrail_message": guardrail_warning,
+        "state": updated_state
+    }
+
+
+@app.post("/api/chat")
+def chat_copilot_endpoint(req: ChatRequest):
+    """
+    Conversational AI Copilot endpoint grounded on the store's live LangGraph RestockState.
+    """
+    state_values = _LAST_ANALYZED_STATE.get(req.thread_id) or _LAST_ANALYZED_STATE.get("latest")
+    if not state_values:
+        config = {"configurable": {"thread_id": req.thread_id}}
+        snapshot = _SHARED_PIPELINE.get_state(config)
+        state_values = snapshot.values if snapshot and snapshot.values else {}
+
+    # If no session has run yet, bootstrap default sample state so the chatbot is immediately grounded
+    if not state_values:
+        _ensure_seeded()
+        inv_df = pd.read_csv(ROOT_DIR / "data" / "sample_inventory.csv")
+        sales_df = pd.read_csv(ROOT_DIR / "data" / "sample_sales.csv")
+        state_values = run_restock_pipeline(
+            budget_lkr=30000.0,
+            inventory_records=inv_df.to_dict(orient="records"),
+            sales_records=sales_df.to_dict(orient="records"),
+            thread_id=req.thread_id,
+            planning_horizon_days=7
+        )
+        _LAST_ANALYZED_STATE[req.thread_id] = state_values
+        _LAST_ANALYZED_STATE["latest"] = state_values
+
+    result = chat_with_stockwise_agent(
+        message=req.message,
+        state=state_values,
+        history=req.history
+    )
+    return result
+

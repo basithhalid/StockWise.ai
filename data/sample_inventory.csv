@@ -1,13 +1,13 @@
 sku_id,product_name,category,current_stock,min_safety_stock,unit_cost_lkr,selling_price_lkr,expiry_date
-SKU-001,Anchor Full Cream Milk Powder 400g,Dairy,2,12,1050.0,1180.0,2027-08-17
-SKU-002,White Sugar 1kg,Staples,5,25,260.0,290.0,2027-05-17
+SKU-001,Anchor Full Cream Milk Powder 400g,Dairy,2,12,1050.0,1180.0,2026-11-26
+SKU-002,White Sugar 1kg,Staples,5,25,260.0,275.0,2027-05-17
 SKU-003,Mysore Dhal 1kg,Staples,8,20,320.0,360.0,2027-02-26
-SKU-004,Keeri Samba Rice 5kg,Grains,3,10,1450.0,1620.0,2027-10-15
+SKU-004,Keeri Samba Rice 5kg,Grains,3,10,1450.0,1530.0,2027-10-15
 SKU-005,Munchee Super Cream Cracker 500g,Snacks,4,15,420.0,480.0,2027-11-15
-SKU-006,Maliban Gold Marie 300g,Snacks,6,15,280.0,330.0,2027-08-13
+SKU-006,Maliban Gold Marie 300g,Snacks,6,15,280.0,330.0,2026-11-23
 SKU-007,Sunlight Care Lemon Soap 100g,Household,12,20,140.0,165.0,2027-11-09
 SKU-008,Ceylonta Black Tea 200g,Beverages,3,10,310.0,360.0,2027-11-04
 SKU-009,Flora Facial Tissues 100s,Household,25,10,210.0,260.0,2027-07-04
-SKU-010,MD Tomato Sauce 400g,Groceries,18,8,380.0,450.0,2027-09-20
-SKU-011,Kist Mixed Fruit Jam 500g,Groceries,14,6,520.0,600.0,2027-10-01
+SKU-010,MD Tomato Sauce 400g,Groceries,18,8,380.0,450.0,2026-11-22
+SKU-011,Kist Mixed Fruit Jam 500g,Groceries,14,6,520.0,600.0,2026-11-18
 SKU-012,Prima Special Wheat Flour 1kg,Staples,4,18,210.0,240.0,2027-08-12

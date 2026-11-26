@@ -1,6 +1,6 @@
 """
 src/ui/app.py
-Streamlit Web Application & Human-in-the-Loop Dashboard for StockWise AI.
+Simple, Shop-Owner-Friendly Streamlit Interface for StockWise AI.
 """
 
 import sys
@@ -18,264 +18,280 @@ import pandas as pd
 import json
 
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
-from src.agent.guardrails import validate_budget_bounds
+from src.agent.orchestrator import chat_with_stockwise_agent
 from src.backend.db import init_db, seed_suppliers_from_json
-from src.agent.orchestrator import answer_merchant_query
 
-# Page Configuration
 st.set_page_config(
-    page_title="StockWise AI | Restock Assistant",
-    page_icon="📦",
+    page_title="StockWise AI | Smart Shop Assistant",
+    page_icon="🛒",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# Custom Styling
-st.markdown("""
-<style>
-    .metric-card {
-        background-color: #f8fafc;
-        border: 1px solid #e2e8f0;
-        border-radius: 8px;
-        padding: 16px;
-        margin-bottom: 12px;
-    }
-    .badge-critical { color: #dc2626; font-weight: bold; }
-    .badge-high { color: #ea580c; font-weight: bold; }
-    .badge-medium { color: #0284c7; }
-</style>
-""", unsafe_allow_html=True)
-
-# Session State Initialization
 if "pipeline_state" not in st.session_state:
     st.session_state.pipeline_state = None
 if "po_approved" not in st.session_state:
     st.session_state.po_approved = False
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = [
+if "chat_messages" not in st.session_state:
+    st.session_state.chat_messages = [
         {
             "role": "assistant",
-            "content": "👋 **Hello! I am your StockWise AI Assistant.**\n\nAsk me anything about your current inventory, supplier price comparisons, or why certain restock quantities were chosen!"
+            "content": "Hello! I've checked your shop's stock, expiry dates, sales trends, and profit margins. Ask me anything in plain English!"
         }
     ]
 
 # ---------------------------------------------------------
-# Sidebar: Configuration & Data Ingestion
+# Sidebar: Simple Shop Settings
 # ---------------------------------------------------------
 with st.sidebar:
-    st.title("📦 StockWise AI")
-    st.caption("Autonomous Procurement & Restock Agent for SMEs")
+    st.title("🛒 StockWise AI")
+    st.caption("Smart Restocking, Expiry Alerts & Profit Assistant")
     st.divider()
 
-    st.subheader("1. Restock Parameters")
+    st.subheader("1. Your Purchasing Budget")
     budget_lkr = st.number_input(
-        "Available Budget (LKR)",
+        "Cash Available to Spend (LKR)",
         min_value=1000.0,
         max_value=1000000.0,
         value=30000.0,
-        step=1000.0,
-        help="Strict upper limit for the replenishment cycle."
+        step=1000.0
     )
-    horizon_days = st.slider("Planning Horizon (Days)", min_value=3, max_value=30, value=7)
+    horizon_days = st.slider("Plan Stock For Next (Days)", min_value=3, max_value=30, value=7)
 
     st.divider()
-    st.subheader("2. Store Datasets")
+    st.subheader("2. Shop Records")
 
-    uploaded_inv = st.file_uploader("Current Stock (CSV)", type=["csv"])
-    uploaded_sales = st.file_uploader("Sales History (CSV)", type=["csv"])
+    use_sample_data = st.checkbox("Use sample grocery shop data", value=True)
+    uploaded_inv = None
+    uploaded_sales = None
+    if not use_sample_data:
+        uploaded_inv = st.file_uploader("Upload Current Stock (CSV)", type=["csv"])
+        uploaded_sales = st.file_uploader("Upload Past Sales (CSV)", type=["csv"])
 
-    use_sample_data = st.checkbox("Use bundled sample retail data", value=True)
-
-    if st.button("🚀 Run Autonomous Restock Analysis", type="primary", use_container_width=True):
+    if st.button("✨ Create My Shopping Plan", type="primary", use_container_width=True):
         st.session_state.po_approved = False
-        with st.spinner("Analyzing store velocity, sourcing vendors & optimizing budget..."):
+        with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
-                # Load inventory
                 if uploaded_inv is not None:
                     inv_df = pd.read_csv(uploaded_inv)
                 elif use_sample_data:
                     inv_df = pd.read_csv("data/sample_inventory.csv")
                 else:
-                    st.error("Please upload or enable sample inventory CSV.")
+                    st.error("Please upload your Current Stock CSV.")
                     st.stop()
 
-                # Load sales
                 if uploaded_sales is not None:
                     sales_df = pd.read_csv(uploaded_sales)
                 elif use_sample_data:
                     sales_df = pd.read_csv("data/sample_sales.csv")
                 else:
-                    st.error("Please upload or enable sample sales CSV.")
+                    st.error("Please upload your Past Sales CSV.")
                     st.stop()
 
-                # Seed DB if not present
                 init_db()
                 seed_suppliers_from_json("data/sample_suppliers.json")
 
-                # Execute LangGraph Pipeline up to Human Approval Gate
                 state_output = run_restock_pipeline(
                     budget_lkr=budget_lkr,
                     inventory_records=inv_df.to_dict(orient="records"),
                     sales_records=sales_df.to_dict(orient="records"),
-                    thread_id="streamlit_user_session"
+                    thread_id="streamlit_user_session",
+                    planning_horizon_days=horizon_days
                 )
                 st.session_state.pipeline_state = state_output
-                st.success("Analysis complete! Review the draft purchase order below.")
+                st.success("Your shopping plan is ready!")
 
             except Exception as e:
-                st.error(f"Error executing restock pipeline: {str(e)}")
+                st.error(f"Could not create plan: {str(e)}")
 
 # ---------------------------------------------------------
-# Main Panel: Results & Human-in-the-Loop Gate
+# Main Panel
 # ---------------------------------------------------------
-st.title("🛒 Inventory Restock Intelligence Dashboard")
+st.title("🏪 Your Shop Assistant")
 
 state = st.session_state.pipeline_state
 
 if not state:
-    st.info("👈 Set your purchasing budget and click **'Run Autonomous Restock Analysis'** in the sidebar to begin.")
+    st.info("👈 Enter your budget on the left and click **'Create My Shopping Plan'** to get started.")
 else:
     deficits = state.get("deficits", [])
-    quotes = state.get("supplier_quotes", [])
+    overstock_items = state.get("overstock_items", [])
+    demand_trends = state.get("demand_trends", [])
+    expiry_alerts = state.get("expiry_alerts", [])
+    profitability_report = state.get("profitability_report", [])
     allocated_items = state.get("optimized_items", [])
     total_spent = state.get("total_allocated_cost", 0.0)
     rationale = state.get("agent_rationale", "")
     po_draft = state.get("final_purchase_order", {})
 
-    # Top Metrics
+    # 4 Simple Summary Metrics
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        st.metric("Total Deficit SKUs", len(deficits))
+        st.metric("Order Total", f"LKR {total_spent:,.0f}", delta=f"LKR {budget_lkr - total_spent:,.0f} left")
     with col2:
         critical_count = sum(1 for d in deficits if d.get("urgency") == "CRITICAL")
-        st.metric("Critical Stockouts (<2d)", critical_count)
+        st.metric("Items Running Low", f"{len(deficits)} Products", delta=f"{critical_count} urgent")
     with col3:
-        st.metric("Budget Limit", f"LKR {budget_lkr:,.2f}")
+        total_expiry_loss = sum(e.get("estimated_loss_lkr", 0.0) for e in expiry_alerts)
+        st.metric("Expiring Soon", f"{len(expiry_alerts)} Products", delta=f"Save LKR {total_expiry_loss:,.0f}")
     with col4:
-        st.metric("Optimized Allocation", f"LKR {total_spent:,.2f}",
-                  delta=f"-LKR {budget_lkr - total_spent:,.2f} remaining")
+        low_margin_count = sum(1 for p in profitability_report if p.get("is_low_profitability"))
+        st.metric("Low-Profit Items", f"{low_margin_count} Products")
 
     st.divider()
 
-    # Tabs for structured review
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "📋 Purchase Order Approval (HITL)",
-        "🔍 Demand & Deficit Analytics",
-        "🏢 Supplier Sourcing & Terms",
-        "💬 Ask StockWise Copilot"
+    # 5 Clean, Easy-to-Understand Tabs
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "🛒 1. Next Order",
+        "💬 2. AI Chatbot",
+        "📦 3. Stock & Demand",
+        "⏳ 4. Expiry & Discounts",
+        "💰 5. Profit & Prices"
     ])
 
-    # ---------------- TAB 1: HUMAN-IN-THE-LOOP APPROVAL ----------------
+    # ---------------- TAB 1: NEXT ORDER ----------------
     with tab1:
-        st.subheader("Human-in-the-Loop Review Gate")
-
-        # Strategic Rationale from Gemini
+        st.subheader("Recommended Shopping List")
         if rationale:
-            st.info(f"💡 **Agent Restock Rationale:**\n\n{rationale}")
+            st.info(f"✨ **AI Summary:** {rationale}")
 
-        # Budget Progress
         progress_val = min(1.0, total_spent / budget_lkr) if budget_lkr > 0 else 0.0
-        st.progress(progress_val, text=f"Budget Allocated: LKR {total_spent:,.2f} of LKR {budget_lkr:,.2f}")
+        st.progress(progress_val, text=f"Budget Used: LKR {total_spent:,.2f} of LKR {budget_lkr:,.2f}")
 
-        # Draft Items Table
         if allocated_items:
-            po_df = pd.DataFrame(allocated_items)
-            display_cols = ["sku_id", "product_name", "supplier_name", "units_ordered", "unit_price_lkr",
-                            "total_cost_lkr"]
-            st.dataframe(po_df[display_cols], use_container_width=True)
+            po_df = pd.DataFrame(allocated_items).rename(columns={
+                "product_name": "Product",
+                "supplier_name": "Supplier",
+                "units_ordered": "Quantity to Buy",
+                "unit_price_lkr": "Unit Price (LKR)",
+                "total_cost_lkr": "Total Cost (LKR)"
+            })
+            st.dataframe(po_df[["Product", "Supplier", "Quantity to Buy", "Unit Price (LKR)", "Total Cost (LKR)"]], use_container_width=True, hide_index=True)
 
-            # Approval & Replanning Actions
-            col_app, col_mod = st.columns([1, 1])
-
+            col_app, col_mod = st.columns(2)
             with col_app:
-                if st.button("✅ Approve Purchase Order", type="primary", use_container_width=True):
+                if st.button("✅ Approve Order", type="primary", use_container_width=True):
                     final_state = resume_pipeline_with_approval(approved=True, thread_id="streamlit_user_session")
                     st.session_state.pipeline_state = final_state
                     st.session_state.po_approved = True
-                    st.success("🎉 Purchase Order APPROVED and finalized!")
+                    st.success("🎉 Order Approved!")
 
             with col_mod:
-                replan_note = st.text_input("Modification Instructions (if rejecting):",
-                                            placeholder="e.g. Prioritize more Dhal, reduce Rice")
-                if st.button("🔄 Request Re-plan / Re-allocate", use_container_width=True):
+                replan_note = st.text_input("Want to change something?", placeholder="e.g. Add more Dhal, reduce Flour")
+                if st.button("🔄 Update My Order", use_container_width=True):
                     if replan_note:
-                        with st.spinner("Re-optimizing budget with your feedback..."):
-                            replan_state = resume_pipeline_with_approval(approved=False, rejection_reason=replan_note,
-                                                                         thread_id="streamlit_user_session")
-                            st.session_state.pipeline_state = replan_state
-                            st.rerun()
+                        replan_state = resume_pipeline_with_approval(
+                            approved=False,
+                            rejection_reason=replan_note,
+                            thread_id="streamlit_user_session"
+                        )
+                        st.session_state.pipeline_state = replan_state
+                        st.rerun()
                     else:
-                        st.warning("Please enter feedback before requesting a re-plan.")
+                        st.warning("Please type what you want to change first.")
 
-            # PO Export Section
             if st.session_state.po_approved or po_draft.get("status") == "APPROVED":
-                st.success("✅ Order is locked and approved.")
                 st.download_button(
-                    "📥 Download Purchase Order (Markdown)",
+                    "📥 Download Approved Order",
                     data=po_draft.get("markdown_report", ""),
-                    file_name=f"{po_draft.get('po_id', 'PO')}.md",
+                    file_name=f"{po_draft.get('po_id', 'Order')}.md",
                     mime="text/markdown"
                 )
-                st.download_button(
-                    "📥 Download Purchase Order (JSON)",
-                    data=json.dumps(po_draft, indent=2),
-                    file_name=f"{po_draft.get('po_id', 'PO')}.json",
-                    mime="application/json"
-                )
-        else:
-            st.warning("No items allocated within the current budget constraints.")
 
-    # ---------------- TAB 2: DEFICIT ANALYTICS ----------------
+    # ---------------- TAB 2: AI CHATBOT ----------------
     with tab2:
-        st.subheader("7-Day Projected Inventory Deficits")
-        if deficits:
-            def_df = pd.DataFrame(deficits)
-            st.dataframe(def_df[["sku_id", "product_name", "current_stock", "min_safety_stock", "daily_velocity",
-                                 "days_left", "units_needed", "abc_tier", "urgency"]], use_container_width=True)
-        else:
-            st.info("No deficits detected.")
+        st.subheader("💬 Ask Your StockWise AI Assistant")
 
-    # ---------------- TAB 3: SUPPLIER SOURCING ----------------
-    with tab3:
-        st.subheader("Multi-Vendor Quotes & Stock Availability")
-        if quotes:
-            q_df = pd.DataFrame(quotes)
-            st.dataframe(q_df[["sku_id", "supplier_name", "unit_price_lkr", "moq", "lead_time_days", "in_stock"]],
-                         use_container_width=True)
+        q1, q2, q3 = st.columns(3)
+        quick_prompt = None
+        with q1:
+            if st.button("⏳ Expiring items & discounts", use_container_width=True):
+                quick_prompt = "Which items are expiring soon and what discounts do you recommend?"
+        with q2:
+            if st.button("🚚 Why switch milk supplier?", use_container_width=True):
+                quick_prompt = "Why did you switch suppliers for Anchor Milk Powder?"
+        with q3:
+            if st.button("💰 Low-profit products", use_container_width=True):
+                quick_prompt = "Which products have low profit margins and need repricing?"
 
-        st.subheader("ChromaDB Supplier Terms & Policies")
-        pdf_terms = state.get("supplier_pdf_terms", [])
-        if pdf_terms:
-            for term in pdf_terms:
-                st.markdown(f"- {term}")
-        else:
-            st.caption("Standard payment: Cash on delivery / 7-day credit for verified retail partners.")
+        for msg in st.session_state.chat_messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
 
-    # ---------------- TAB 4: INTERACTIVE CHATBOT ----------------
-    with tab4:
-        st.subheader("💬 StockWise Conversational Copilot")
-        st.caption("Ask questions about item velocities, vendor stockouts, or budget trade-offs.")
-
-        # Display chat messages from history
-        for message in st.session_state.chat_history:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-
-        # Chat Input
-        if user_query := st.chat_input("Ask a question about your inventory or replenishment plan..."):
-            # Display user message
-            st.session_state.chat_history.append({"role": "user", "content": user_query})
+        user_query = st.chat_input("Type your question in plain English...") or quick_prompt
+        if user_query:
+            st.session_state.chat_messages.append({"role": "user", "content": user_query})
             with st.chat_message("user"):
                 st.markdown(user_query)
 
-            # Generate assistant response
+            res = chat_with_stockwise_agent(
+                message=user_query,
+                state=state,
+                history=st.session_state.chat_messages
+            )
+            reply_text = res.get("reply", "")
+            st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
-                with st.spinner("Analyzing store context..."):
-                    bot_reply = answer_merchant_query(
-                        user_query=user_query,
-                        current_state=state,
-                        chat_history=st.session_state.chat_history
-                    )
-                    st.markdown(bot_reply)
+                st.markdown(reply_text)
 
-            st.session_state.chat_history.append({"role": "assistant", "content": bot_reply})
+    # ---------------- TAB 3: STOCK & DEMAND ----------------
+    with tab3:
+        st.subheader("Products Running Low")
+        if deficits:
+            def_df = pd.DataFrame(deficits).rename(columns={
+                "product_name": "Product",
+                "current_stock": "In Stock Now",
+                "daily_velocity": "Daily Sales",
+                "days_left": "Days Until Empty",
+                "units_needed": "Suggested Reorder",
+                "urgency": "Urgency"
+            })
+            st.dataframe(def_df[["Product", "In Stock Now", "Daily Sales", "Days Until Empty", "Suggested Reorder", "Urgency"]], use_container_width=True, hide_index=True)
+
+        st.subheader("7-Day & 30-Day Customer Demand Forecast")
+        if demand_trends:
+            tr_df = pd.DataFrame(demand_trends).rename(columns={
+                "product_name": "Product",
+                "trend_direction": "Sales Trend",
+                "forecast_7d_units": "Expected Next 7 Days",
+                "forecast_30d_units": "Expected Next 30 Days",
+                "agent_insight": "What You Should Know"
+            })
+            st.dataframe(tr_df[["Product", "Sales Trend", "Expected Next 7 Days", "Expected Next 30 Days", "What You Should Know"]], use_container_width=True, hide_index=True)
+
+        if overstock_items:
+            st.subheader("Overstocked & Slow-Moving Products")
+            ov_df = pd.DataFrame(overstock_items).rename(columns={
+                "product_name": "Product",
+                "current_stock": "Current Stock",
+                "excess_units": "Extra Units",
+                "tied_up_capital_lkr": "Cash Tied Up (LKR)",
+                "recommendation": "Advice"
+            })
+            st.dataframe(ov_df[["Product", "Current Stock", "Extra Units", "Cash Tied Up (LKR)", "Advice"]], use_container_width=True, hide_index=True)
+
+    # ---------------- TAB 4: EXPIRY & DISCOUNTS ----------------
+    with tab4:
+        st.subheader("Products Nearing Expiry & Suggested Discounts")
+        if expiry_alerts:
+            for alert in expiry_alerts:
+                st.warning(f"**{alert['product_name']}**: {alert['agent_recommendation']}  \n💡 **Promotion Idea:** {alert['promotional_bundle']}")
+
+    # ---------------- TAB 5: PROFIT & PRICES ----------------
+    with tab5:
+        st.subheader("Product Profit Margins & Selling Price Advice")
+        if profitability_report:
+            for p in profitability_report:
+                if p.get("is_low_profitability"):
+                    st.warning(f"💡 **{p['product_name']}**: {p['agent_pricing_advice']}")
+
+            pr_df = pd.DataFrame(profitability_report).rename(columns={
+                "product_name": "Product",
+                "unit_cost_lkr": "Buying Cost (LKR)",
+                "selling_price_lkr": "Selling Price (LKR)",
+                "unit_profit_lkr": "Profit per Unit (LKR)",
+                "profit_margin_pct": "Profit Margin (%)",
+                "recommended_selling_price_lkr": "Suggested Price (LKR)",
+                "profitable_combo_pairing": "Good Combo Idea"
+            })
+            st.dataframe(pr_df[["Product", "Buying Cost (LKR)", "Selling Price (LKR)", "Profit per Unit (LKR)", "Profit Margin (%)", "Suggested Price (LKR)", "Good Combo Idea"]], use_container_width=True, hide_index=True)
