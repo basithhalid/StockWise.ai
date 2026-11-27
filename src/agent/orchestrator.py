@@ -80,10 +80,14 @@ def _candidate_gemini_models(primary_model: str) -> List[str]:
     return models
 
 _RECEIPT_VERB_PATTERN = re.compile(
-    r"\b(?:receiv\w*|arriv\w*|deliver\w*|came\s+in|got\s+(?:(?:the|my)\s+)?order|stock(?:ed)?\s+in)\b",
+    r"\b(?:receiv\w*|reciev\w*|arriv\w*|deliver\w*|came\s+in|got\s+(?:(?:the|my)\s+)?order|stock(?:ed)?\s+in)\b",
     re.IGNORECASE,
 )
 _RECEIPT_PO_PATTERN = re.compile(r"\b(PO-[0-9A-Za-z-]+)\b", re.IGNORECASE)
+_RECEIPT_ORDER_NUM_PATTERN = re.compile(
+    r"\border\s+(?:number\s+|#\s*)?[\"']?([0-9][0-9A-Za-z-]{2,})[\"']?",
+    re.IGNORECASE,
+)
 _RECEIPT_LATEST_PATTERN = re.compile(
     r"\b(?:latest|last|(?:most\s+)?recent)\s+(?:approved\s+)?order\b",
     re.IGNORECASE,
@@ -609,8 +613,9 @@ def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Op
         return None
 
     po_match = _RECEIPT_PO_PATTERN.search(text)
+    order_num_match = None if po_match else _RECEIPT_ORDER_NUM_PATTERN.search(text)
     latest_match = _RECEIPT_LATEST_PATTERN.search(text)
-    if not po_match and not latest_match:
+    if not po_match and not order_num_match and not latest_match:
         return None
 
     try:
@@ -619,8 +624,8 @@ def _detect_and_build_receipt_preview(message: str, state: Dict[str, Any]) -> Op
         from backend.db import get_purchase_order, list_purchase_orders, list_inventory_items
 
     try:
-        if po_match:
-            raw_po_id = po_match.group(1)
+        if po_match or order_num_match:
+            raw_po_id = po_match.group(1) if po_match else f"PO-{order_num_match.group(1)}"
             requested_po_id = raw_po_id.upper()
             po = get_purchase_order(requested_po_id)
             if po is None and raw_po_id != requested_po_id:

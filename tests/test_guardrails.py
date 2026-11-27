@@ -802,6 +802,20 @@ def test_chat_receipt_intent_case_insensitive_db_error_and_non_receipt_queries(t
     assert res_lower["pending_receipt"]["items"][0]["product_name"] == "Special Tea Pack"
     assert res_lower["pending_receipt"]["items"][0]["units_ordered"] == 5
 
+    # 1b. Quoted PO ID and common 'recieved' typo (and bare order number after 'the order')
+    for typo_msg in (
+        'the order "PO-20261127-LOW1" has recieved ',
+        'the order "20261127-LOW1" has recieved',
+    ):
+        res_typo = orchestrator.chat_with_stockwise_agent(
+            message=typo_msg,
+            state={},
+            strict_offline_mode=False,
+        )
+        assert res_typo["guardrail_triggered"] is False
+        assert res_typo["privacy_mode"] == "LOCAL_RECEIPT_PREVIEW"
+        assert res_typo["pending_receipt"]["po_id"] == "po-20261127-low1"
+
     # 2. Negative non-receipt queries must bypass receipt preview completely
     for non_receipt_msg in ("Why didn't you order Anchor Milk?", "Show me approved orders"):
         assert orchestrator._detect_and_build_receipt_preview(non_receipt_msg, {}) is None
