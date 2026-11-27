@@ -205,3 +205,46 @@ def test_add_item_to_inventory_via_chat_and_api_hitl(tmp_path: Path, monkeypatch
     new_sku = ok_sup.json()["item"]["sku_id"]
     quotes_99 = db_mod.compare_suppliers_for_skus([new_sku], db_path=db_path)
     assert len(quotes_99) == 1 and quotes_99[0]["supplier_id"] == "SUP-99"
+
+
+def test_copilot_clarifying_questions_in_suitable_areas(tmp_path: Path):
+    db_path = _seed_store(tmp_path)
+
+    # 1. Incomplete inventory_update: product given without quantity -> asks for quantity
+    no_qty = run_copilot_routing("Update stock for Anchor Milk Powder", db_path=db_path)
+    assert no_qty["pending_action"] is None
+    assert "quantity" in no_qty["direct_reply"].lower()
+    assert "SKU-001" in no_qty["direct_reply"]
+
+    # 2. Incomplete inventory_update: quantity given without product -> asks for SKU
+    no_sku = run_copilot_routing("Set stock to 25", db_path=db_path)
+    assert no_sku["pending_action"] is None
+    assert "sku" in no_sku["direct_reply"].lower()
+
+    # 3. Missing-name inventory_add -> asks for product name instead of empty form
+    no_name = run_copilot_routing("Add new item to inventory", db_path=db_path)
+    assert no_name["pending_action"] is None
+    assert "product name" in no_name["direct_reply"].lower()
+
+    # 4. Broad open-ended query -> asks which area to focus on
+    broad = run_copilot_routing("What should I do with my shop?", db_path=db_path)
+    assert "focus on" in broad["direct_reply"].lower()
+
+    # 5. Ambiguous supplier query -> asks which supplier
+    db_mod.seed_suppliers_from_data(
+        {
+            "suppliers": [
+                {"supplier_id": "SUP-11", "supplier_name": "Metro Traders North", "delivery_days": ["Monday"], "lead_time_days": 1, "items": {}},
+                {"supplier_id": "SUP-12", "supplier_name": "Metro Traders South", "delivery_days": ["Tuesday"], "lead_time_days": 2, "items": {}},
+            ]
+        },
+        replace=False,
+        db_path=db_path,
+    )
+    amb_sup = run_copilot_routing("Check supplier Metro Traders", db_path=db_path)
+    assert "SUP-11" in amb_sup["direct_reply"] and "SUP-12" in amb_sup["direct_reply"]
+
+    # 6. Direct factual query does NOT interrupt with a clarifying question
+    direct = run_copilot_routing("How much SKU-001 stock is left?", db_path=db_path)
+    assert direct["direct_reply"] is None
+    assert direct["tool_results"][0]["status"] == "FOUND"

@@ -215,10 +215,15 @@ def retrieve_context_node(state: CopilotState) -> Dict[str, Any]:
             prod_res = engine.products.resolve_product(query_phrase)
             if prod_res.status == BusinessStatus.FOUND:
                 sup_res = engine.suppliers.check_availability(prod_res.data["sku_id"])
+            elif prod_res.status == BusinessStatus.AMBIGUOUS:
+                sup_res = prod_res
+                ambiguous_candidates = prod_res.candidates
             else:
                 sup_res = engine.suppliers.resolve_supplier(query_phrase)
                 if sup_res.status == BusinessStatus.FOUND:
                     sup_res = engine.suppliers.get_supplier_products(sup_res.data["supplier_id"])
+                elif sup_res.status == BusinessStatus.AMBIGUOUS:
+                    ambiguous_candidates = sup_res.candidates
                 else:
                     sup_res = engine.suppliers.resolve_brand_suppliers(query_phrase)
         results.append(sup_res.model_dump())
@@ -253,6 +258,29 @@ def retrieve_context_node(state: CopilotState) -> Dict[str, Any]:
             po_res = engine.procurement.track_approvals()
         results.append(po_res.model_dump())
 
+    elif state.intent == "general_business":
+        ql = state.cleaned_message.lower().strip()
+        broad_patterns = (
+            r"\bwhat\s+should\s+i\s+do\b",
+            r"\bwhat\s+next\b",
+            r"\bhelp\s+me\s+with\s+(?:my\s+)?(?:shop|store|inventory|business)\b",
+            r"\boptimize\s+my\s+shop\b",
+            r"\banything\s+i\s+should\s+know\b",
+        )
+        if any(re.search(p, ql) for p in broad_patterns):
+            return {
+                "tool_results": results,
+                "ambiguous_candidates": ambiguous_candidates,
+                "tools_executed": tools_exec,
+                "direct_reply": (
+                    "I can help with several areas — which one would you like to focus on first?\n"
+                    "- **Restocking & Budget:** What to order next or why an item was skipped\n"
+                    "- **Expiring Stock:** Items nearing expiry and suggested clearance discounts\n"
+                    "- **Suppliers & Stockouts:** Vendor availability, lead times, or switches\n"
+                    "- **Profit & Pricing:** Low-margin items and suggested selling prices"
+                ),
+            }
+
     return {
         "tool_results": results,
         "ambiguous_candidates": ambiguous_candidates,
@@ -261,9 +289,15 @@ def retrieve_context_node(state: CopilotState) -> Dict[str, Any]:
 
 
 def ambiguity_clarify_node(state: CopilotState) -> Dict[str, Any]:
-    lines = ["I found multiple matching products. Please clarify which exact SKU you mean:"]
-    for c in state.ambiguous_candidates[:5]:
-        lines.append(f"- **{c.get('product_name')} ({c.get('sku_id')})**")
+    first = state.ambiguous_candidates[0] if state.ambiguous_candidates else {}
+    if "supplier_id" in first and "sku_id" not in first:
+        lines = ["I found multiple matching suppliers. Please clarify which supplier you mean:"]
+        for c in state.ambiguous_candidates[:5]:
+            lines.append(f"- **{c.get('supplier_name')} ({c.get('supplier_id')})**")
+    else:
+        lines = ["I found multiple matching products. Please clarify which exact SKU you mean:"]
+        for c in state.ambiguous_candidates[:5]:
+            lines.append(f"- **{c.get('product_name')} ({c.get('sku_id')})**")
     return {"direct_reply": "\n".join(lines)}
 
 
@@ -323,6 +357,14 @@ def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
     """
     if state.intent in ("inventory_add", "product_registration"):
         fields = _extract_inventory_add_fields(state.cleaned_message, state.extracted_sku)
+        if not fields["product_name"]:
+            return {
+                "direct_reply": (
+                    "What is the **product name** you would like to add to inventory? "
+                    "You can also include starting stock, safety stock, unit cost, and selling price "
+                    "(for example: *Add Milo 400g to inventory, stock 20, safety 10, cost 950, price 1100*)."
+                )
+            }
         if state.confirmed_write and fields["product_name"]:
             engine = BusinessContextEngine(store_id=state.store_id, db_path=state.db_path)
             res = engine.inventory.add_inventory_item(
@@ -357,17 +399,46 @@ def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
             ),
         }
 
+    target_sku = state.extracted_sku
+    if state.intent == "inventory_update" and not target_sku and state.extracted_entity:
+        engine = BusinessContextEngine(store_id=state.store_id, db_path=state.db_path)
+        prod_res = engine.products.resolve_product(state.extracted_entity)
+        if prod_res.status == BusinessStatus.FOUND:
+            target_sku = prod_res.data.get("sku_id")
+
+    if state.intent == "inventory_update" and (not target_sku or state.extracted_qty is None):
+        if not target_sku and state.extracted_qty is not None:
+            return {
+                "direct_reply": (
+                    f"Which **product or SKU** should I update to **{state.extracted_qty} units**? "
+                    f"(For example: *Update stock for SKU-001 to {state.extracted_qty}*.)"
+                )
+            }
+        if target_sku and state.extracted_qty is None:
+            return {
+                "direct_reply": (
+                    f"What **new stock quantity** should I set for **{target_sku}**? "
+                    f"(For example: *Update stock for {target_sku} to 25*.)"
+                )
+            }
+        return {
+            "direct_reply": (
+                "Which **product/SKU** and **new stock quantity** would you like to update? "
+                "(For example: *Update stock for SKU-001 to 25*.)"
+            )
+        }
+
     if state.confirmed_write:
         engine = BusinessContextEngine(store_id=state.store_id, db_path=state.db_path)
-        if state.intent == "inventory_update" and state.extracted_sku and state.extracted_qty is not None:
+        if state.intent == "inventory_update" and target_sku and state.extracted_qty is not None:
             res = engine.inventory.update_stock(
-                state.extracted_sku,
+                target_sku,
                 new_stock=state.extracted_qty,
                 notes="Confirmed via Copilot HITL gate",
                 actor="copilot_hitl",
             )
             return {
-                "direct_reply": f"Updated **{state.extracted_sku}** stock to **{state.extracted_qty}** (status: `{res.status.value}`).",
+                "direct_reply": f"Updated **{target_sku}** stock to **{state.extracted_qty}** (status: `{res.status.value}`).",
                 "tool_results": state.tool_results + [res.model_dump()],
             }
         return {"direct_reply": "Write action confirmed, but required parameters (SKU and quantity) were incomplete."}
@@ -375,7 +446,7 @@ def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
     pending = {
         "action_type": state.intent,
         "intent": state.intent,
-        "sku_id": state.extracted_sku,
+        "sku_id": target_sku,
         "quantity": state.extracted_qty,
         "requires_approval": True,
         "message": state.cleaned_message,
@@ -384,7 +455,7 @@ def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
         "pending_action": pending,
         "direct_reply": (
             f"**Confirmation Required:** Your request (`{state.intent}`) modifies store records. "
-            f"Please confirm the target SKU (`{state.extracted_sku or 'specify SKU'}`) and values before applying."
+            f"Please confirm updating **{target_sku or 'the selected SKU'}** to **{state.extracted_qty} units**."
         ),
     }
 
