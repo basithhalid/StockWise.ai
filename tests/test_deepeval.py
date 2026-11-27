@@ -376,4 +376,44 @@ def test_live_gemini_deepeval_suite():
     assert result["failed_cases"] == 0, f"Live Gemini DeepEval failures: {result}"
 
 
+def test_runner_cli_deepeval_flag_exits_zero(capsys):
+    from evals.runner import main
+
+    exit_code = main(["--deepeval"])
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "Golden-Trajectory Eval Scorecard" in captured.out
+    assert "DeepEval Offline Metric Scorecard" in captured.out
+    assert "100.0%" in captured.out
+
+
+def test_runner_cli_llm_judge_flag_uses_llm_suite(monkeypatch, capsys):
+    import evals.deepeval_suite as deepeval_suite
+    from evals.runner import main
+
+    monkeypatch.setattr(
+        deepeval_suite,
+        "run_llm_deepeval_suite",
+        lambda: {
+            "mode": "llm_judge",
+            "total_cases": 1,
+            "passed_cases": 1,
+            "failed_cases": 0,
+            "pass_rate": 100.0,
+            "cases": [
+                {
+                    "name": "llm:tradeoff_rationale",
+                    "passed": True,
+                    "metrics": [{"name": "AnswerRelevancy", "score": 0.92, "threshold": 0.7, "passed": True, "reason": "ok"}],
+                }
+            ],
+        },
+    )
+    exit_code = main(["--llm-judge"])
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "DeepEval Gemini-Judge Scorecard" in captured.out
+    assert "llm:tradeoff_rationale" in captured.out
+
+
 

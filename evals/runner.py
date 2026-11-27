@@ -5,13 +5,14 @@ Isolated per-scenario runner and CLI scorecard for StockWise AI's Golden-Traject
 
 from __future__ import annotations
 
+import argparse
 import os
 import sqlite3
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from evals.scenarios import GOLDEN_SCENARIOS, ScenarioFailure
 
@@ -157,12 +158,45 @@ def _format_scorecard(scorecard: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    """CLI entrypoint for running the Golden-Trajectory Eval Suite."""
+def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run StockWise AI evaluation suites.")
+    parser.add_argument(
+        "--deepeval",
+        action="store_true",
+        help="Also run the deterministic offline DeepEval BaseMetric scorecard.",
+    )
+    parser.add_argument(
+        "--llm-judge",
+        action="store_true",
+        help="Also run the live Gemini-as-a-judge DeepEval suite (requires Gemini API key).",
+    )
+    args_list = [] if argv is None else list(argv)
+    return parser.parse_args(args_list)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for running the Golden-Trajectory Eval Suite and optional DeepEval suites."""
+    args = _parse_args(argv)
     scorecard = run_golden_eval_suite()
     print(_format_scorecard(scorecard))
-    return 0 if scorecard["failed_scenarios"] == 0 else 1
+    failed = scorecard["failed_scenarios"]
+
+    if args.deepeval:
+        from evals.deepeval_suite import format_deepeval_scorecard, run_offline_deepeval_suite
+
+        offline_de = run_offline_deepeval_suite()
+        print("\n" + format_deepeval_scorecard(offline_de, "StockWise AI — DeepEval Offline Metric Scorecard"))
+        failed += offline_de["failed_cases"]
+
+    if args.llm_judge:
+        from evals.deepeval_suite import format_deepeval_scorecard, run_llm_deepeval_suite
+
+        llm_de = run_llm_deepeval_suite()
+        print("\n" + format_deepeval_scorecard(llm_de, "StockWise AI — DeepEval Gemini-Judge Scorecard"))
+        failed += llm_de["failed_cases"]
+
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
