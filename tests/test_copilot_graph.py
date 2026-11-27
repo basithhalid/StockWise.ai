@@ -309,3 +309,71 @@ def test_actionable_offline_replies_include_contextual_followup(tmp_path: Path, 
     clean_state = dict(state, expiry_alerts=[])
     no_exp = chat_with_stockwise_agent("Which items are expiring soon?", clean_state, strict_offline_mode=True)["reply"]
     assert not no_exp.strip().endswith("?")
+
+
+def test_prompt_token_optimization_scoped_slices_and_system_instruction(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+    from src.agent import orchestrator
+
+    db_path = _seed_store(tmp_path)
+    monkeypatch.setenv("STOCKWISE_DB_PATH", db_path)
+    monkeypatch.setenv("API_KEY", "test-fake-key")
+    monkeypatch.setattr(orchestrator, "_GEMINI_COOLDOWN_UNTIL", 0.0)
+
+    captured = {}
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config=None):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["config"] = config
+            return types.SimpleNamespace(
+                text="ITEM_06 has 1 unit at risk.",
+                usage_metadata={"prompt_token_count": 120, "candidates_token_count": 15, "total_token_count": 135},
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key=None):
+            self.models = _FakeModels()
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _FakeClient
+    fake_types = types.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = lambda **kw: types.SimpleNamespace(**kw)
+    fake_genai.types = fake_types
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    state = {
+        "budget_lkr": 30000.0,
+        "total_allocated_cost": 12000.0,
+        "expiry_alerts": [{"sku_id": "SKU-006", "product_name": "Maliban Gold Marie 300g", "current_stock": 6, "at_risk_units": 1, "days_to_expiry": 3, "recommended_discount_pct": 20, "alert_level": "3-DAY HIGH ALERT"}],
+        "demand_trends": [{"sku_id": "SKU-001", "product_name": "Anchor", "wow_change_pct": 12.0}],
+        "profitability_report": [{"sku_id": "SKU-002", "product_name": "White Sugar 1kg", "profit_margin_pct": 5.0, "is_low_profitability": True}],
+        "deficits": [],
+        "overstock_items": [],
+        "optimized_items": [],
+        "supplier_quotes": [],
+    }
+    long_history = [
+        {"role": "user", "content": f"msg {i}"} if i % 2 == 0 else {"role": "assistant", "content": "x" * 350}
+        for i in range(8)
+    ]
+    res = chat_with_stockwise_agent("Which items are expiring soon?", state, history=long_history, strict_offline_mode=False)
+    assert res["is_live"] is True
+    assert captured["config"] is not None
+    assert "StockWise AI" in captured["config"].system_instruction
+    assert "Expiry & Waste Alerts" in captured["contents"]
+    assert "Demand Trends" not in captured["contents"]
+    assert "Profitability & Low-Margin Report" not in captured["contents"]
+    # Only 1 matching example (expiry), not supplier switch example
+    assert "ITEM_06" in captured["contents"]
+    assert "SUPPLIER_A" not in captured["contents"]
+    # History trimmed to last 4 messages and assistant turns truncated
+    assert "msg 0" not in captured["contents"]
+    assert "..." in captured["contents"]
