@@ -77,6 +77,11 @@ def classify_intent_and_extract(message: str) -> tuple[str, Optional[str], Optio
     if any(k in ql for k in ("register product", "add new product", "create product", "new sku")):
         return "product_registration", q, extracted_sku, None
 
+    if any(k in ql for k in ("add to inventory", "to inventory", "add item", "add new item")) or (
+        re.search(r"\badd\b.+\b(?:inventory|stock)\b", ql)
+    ):
+        return "inventory_add", q, extracted_sku, None
+
     if any(k in ql for k in ("update stock", "set stock", "adjust stock", "stock count")):
         qty_matches = re.findall(r"(?<!SKU-)(?<!SUP-)\b(\d+)\b", q, re.IGNORECASE)
         qty_val = int(qty_matches[-1]) if qty_matches else None
@@ -262,11 +267,96 @@ def ambiguity_clarify_node(state: CopilotState) -> Dict[str, Any]:
     return {"direct_reply": "\n".join(lines)}
 
 
+def _extract_inventory_add_fields(message: str, extracted_sku: Optional[str] = None) -> Dict[str, Any]:
+    """Extracts structured inventory item fields from a natural-language add-item request."""
+    raw = str(message or "").strip()
+
+    def _num(pattern: str, default: float = 0.0) -> float:
+        m = re.search(pattern, raw, re.IGNORECASE)
+        if not m:
+            return default
+        try:
+            return float(m.group(1).replace(",", ""))
+        except ValueError:
+            return default
+
+    stock_val = int(_num(r"\b(?:stock|qty|quantity)\s*[:=]?\s*(\d+)\b", 0))
+    safety_val = int(_num(r"\b(?:safety(?:\s+stock)?|min(?:\s+stock)?)\s*[:=]?\s*(\d+)\b", 10))
+    cost_val = _num(r"\b(?:cost|buying(?:\s+cost)?|unit\s+cost)\s*[:=]?\s*(?:rs\.?|lkr)?\s*([\d,]+(?:\.\d+)?)\b", 0.0)
+    price_val = _num(r"\b(?:price|selling(?:\s+price)?|sell)\s*[:=]?\s*(?:rs\.?|lkr)?\s*([\d,]+(?:\.\d+)?)\b", 0.0)
+    cat_m = re.search(r"\bcategory\s*[:=]?\s*([A-Za-z][A-Za-z &/-]{1,30})(?:,|;|$)", raw, re.IGNORECASE)
+    exp_m = re.search(r"\b(?:expiry|exp(?:ires)?)\s*[:=]?\s*(\d{4}-\d{2}-\d{2})\b", raw, re.IGNORECASE)
+
+    # Extract product name before comma/field markers
+    head = re.split(
+        r"[,;\n]|\b(?:stock|qty|quantity|safety|min\s+stock|cost|buying|price|selling|category|expiry|exp)\b",
+        raw,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    head = re.sub(
+        r"\b(?:please|can\s+you|add|new|register|create|item|product|sku|to\s+inventory|in\s+inventory|into\s+inventory|to\s+stock|for)\b",
+        " ",
+        head,
+        flags=re.IGNORECASE,
+    )
+    if extracted_sku:
+        head = re.sub(rf"\b{re.escape(extracted_sku)}\b", " ", head, flags=re.IGNORECASE)
+    product_name = re.sub(r"\s+", " ", head).strip(" :-'\"")
+
+    return {
+        "sku_id": extracted_sku or "",
+        "product_name": product_name,
+        "category": cat_m.group(1).strip() if cat_m else "Groceries",
+        "current_stock": max(0, stock_val),
+        "min_safety_stock": max(0, safety_val),
+        "unit_cost_lkr": max(0.0, cost_val),
+        "selling_price_lkr": max(0.0, price_val),
+        "expiry_date": exp_m.group(1) if exp_m else "",
+    }
+
+
 def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
     """
-    Enforces read/write separation: write intents (product_registration, inventory_update)
+    Enforces read/write separation: write intents (inventory_add, product_registration, inventory_update)
     require explicit confirmation (`confirmed_write=True`) before mutating SQLite.
     """
+    if state.intent in ("inventory_add", "product_registration"):
+        fields = _extract_inventory_add_fields(state.cleaned_message, state.extracted_sku)
+        if state.confirmed_write and fields["product_name"]:
+            engine = BusinessContextEngine(store_id=state.store_id, db_path=state.db_path)
+            res = engine.inventory.add_inventory_item(
+                product_name=fields["product_name"],
+                sku_id=fields["sku_id"] or None,
+                category=fields["category"],
+                current_stock=fields["current_stock"],
+                min_safety_stock=fields["min_safety_stock"],
+                unit_cost_lkr=fields["unit_cost_lkr"],
+                selling_price_lkr=fields["selling_price_lkr"],
+                expiry_date=fields["expiry_date"] or None,
+                actor="copilot_hitl",
+            )
+            return {
+                "direct_reply": res.message or f"Added **{fields['product_name']}** to inventory (`{res.status.value}`).",
+                "tool_results": state.tool_results + [res.model_dump()],
+            }
+
+        pending = {
+            "action_type": "add_inventory_item",
+            "intent": state.intent,
+            "requires_approval": True,
+            "item": fields,
+            "message": state.cleaned_message,
+        }
+        item_label = fields["product_name"] or "New Product"
+        return {
+            "pending_action": pending,
+            "direct_reply": (
+                f"**Confirmation Required:** Review and edit the details for **{item_label}** below, "
+                f"then click **Confirm & Add to Inventory** to save it."
+            ),
+        }
+
     if state.confirmed_write:
         engine = BusinessContextEngine(store_id=state.store_id, db_path=state.db_path)
         if state.intent == "inventory_update" and state.extracted_sku and state.extracted_qty is not None:
@@ -283,6 +373,7 @@ def write_approval_gate_node(state: CopilotState) -> Dict[str, Any]:
         return {"direct_reply": "Write action confirmed, but required parameters (SKU and quantity) were incomplete."}
 
     pending = {
+        "action_type": state.intent,
         "intent": state.intent,
         "sku_id": state.extracted_sku,
         "quantity": state.extracted_qty,
@@ -305,7 +396,7 @@ def _route_after_guardrail(state: CopilotState) -> Literal["classify", "end"]:
 def _route_after_retrieve(state: CopilotState) -> Literal["clarify", "write_gate", "end"]:
     if state.ambiguous_candidates:
         return "clarify"
-    if state.intent in ("product_registration", "inventory_update"):
+    if state.intent in ("inventory_add", "product_registration", "inventory_update"):
         return "write_gate"
     return "end"
 

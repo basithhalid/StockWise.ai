@@ -209,6 +209,39 @@ def update_stock_tool(
     return json.dumps(res.model_dump(), indent=2, default=str)
 
 
+@tool
+def add_inventory_item_tool(
+    product_name: str,
+    current_stock: int = 0,
+    min_safety_stock: int = 10,
+    unit_cost_lkr: float = 0.0,
+    selling_price_lkr: float = 0.0,
+    category: str = "Groceries",
+    sku_id: str = "",
+    expiry_date: str = "",
+    store_id: str = "default_store",
+) -> str:
+    """
+    Adds a new item to both the product catalog and live inventory_items table.
+    Write operation: must only execute after explicit human confirmation.
+    """
+    from src.domain.inventory_service import InventoryService
+
+    svc = InventoryService(store_id=store_id)
+    res = svc.add_inventory_item(
+        product_name=product_name,
+        sku_id=sku_id or None,
+        category=category or "Groceries",
+        current_stock=current_stock,
+        min_safety_stock=min_safety_stock,
+        unit_cost_lkr=unit_cost_lkr,
+        selling_price_lkr=selling_price_lkr,
+        expiry_date=expiry_date or None,
+        actor="copilot_hitl",
+    )
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
 COPILOT_READ_TOOLS = [
     lookup_inventory_tool,
     search_products_tool,
@@ -220,4 +253,5 @@ COPILOT_READ_TOOLS = [
 COPILOT_WRITE_TOOLS = [
     register_product_tool,
     update_stock_tool,
+    add_inventory_item_tool,
 ]

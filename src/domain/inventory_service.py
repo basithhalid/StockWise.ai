@@ -225,6 +225,213 @@ class InventoryService:
             confidence=1.0,
         )
 
+    def _next_sku_id(self, cursor: sqlite3.Cursor) -> str:
+        """Generates the next sequential SKU-XXX identifier not present in products or inventory_items."""
+        existing = set()
+        for table in ("inventory_items", "products"):
+            for (sku,) in cursor.execute(
+                f"SELECT sku_id FROM {table} WHERE store_id = ?",
+                (self.store_id,),
+            ).fetchall():
+                existing.add(str(sku).upper())
+        max_num = 0
+        for sku in existing:
+            if sku.startswith("SKU-") and sku[4:].isdigit():
+                max_num = max(max_num, int(sku[4:]))
+        candidate = f"SKU-{max_num + 1:03d}"
+        while candidate in existing:
+            max_num += 1
+            candidate = f"SKU-{max_num + 1:03d}"
+        return candidate
+
+    def add_inventory_item(
+        self,
+        *,
+        product_name: str,
+        sku_id: Optional[str] = None,
+        category: Optional[str] = "Groceries",
+        current_stock: int = 0,
+        min_safety_stock: int = 10,
+        unit_cost_lkr: float = 0.0,
+        selling_price_lkr: float = 0.0,
+        expiry_date: Optional[str] = None,
+        actor: str = "merchant",
+    ) -> BusinessResult:
+        """Atomically registers a new product (if needed) and inserts it into inventory_items."""
+        cleaned_name = str(product_name or "").strip()
+        if not cleaned_name:
+            return BusinessResult(
+                status=BusinessStatus.VALIDATION_ERROR,
+                entity_type="inventory",
+                confidence=0.0,
+                message="product_name is required to add an inventory item.",
+            )
+        for fname, val in (
+            ("current_stock", current_stock),
+            ("min_safety_stock", min_safety_stock),
+            ("unit_cost_lkr", unit_cost_lkr),
+            ("selling_price_lkr", selling_price_lkr),
+        ):
+            if isinstance(val, bool) or float(val) < 0:
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="inventory",
+                    confidence=0.0,
+                    message=f"{fname} must be non-negative.",
+                )
+
+        norm_name = db_mod.normalize_entity_text(cleaned_name)
+        brand, size_unit = db_mod.parse_product_metadata(cleaned_name)
+        final_cat = (str(category or "").strip() or "Groceries")
+        final_exp = (str(expiry_date or "").strip() or None)
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        resolved_path = db_mod._resolve_db_path(self.db_path)
+        db_mod.init_db(resolved_path)
+
+        with contextlib.closing(sqlite3.connect(resolved_path, timeout=10.0, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            try:
+                cleaned_sku = str(sku_id or "").strip().upper() or self._next_sku_id(cursor)
+                existing_inv = cursor.execute(
+                    "SELECT sku_id, product_name FROM inventory_items WHERE store_id = ? AND sku_id = ?",
+                    (self.store_id, cleaned_sku),
+                ).fetchone()
+                if existing_inv is not None:
+                    conn.rollback()
+                    return BusinessResult(
+                        status=BusinessStatus.VALIDATION_ERROR,
+                        entity_type="inventory",
+                        candidates=[dict(existing_inv)],
+                        confidence=1.0,
+                        message=f"SKU '{cleaned_sku}' already exists in inventory.",
+                    )
+
+                for row in cursor.execute(
+                    "SELECT sku_id, product_name FROM inventory_items WHERE store_id = ?",
+                    (self.store_id,),
+                ).fetchall():
+                    if db_mod.normalize_entity_text(row["product_name"]) == norm_name:
+                        conn.rollback()
+                        return BusinessResult(
+                            status=BusinessStatus.VALIDATION_ERROR,
+                            entity_type="inventory",
+                            candidates=[dict(row)],
+                            confidence=1.0,
+                            message=f"Product '{row['product_name']}' ({row['sku_id']}) already exists in inventory.",
+                        )
+
+                cursor.execute(
+                    """
+                    INSERT INTO products (
+                        store_id, sku_id, product_name, brand, category, size_unit,
+                        normalized_name, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(store_id, sku_id) DO UPDATE SET
+                        product_name = excluded.product_name,
+                        brand = COALESCE(products.brand, excluded.brand),
+                        category = COALESCE(excluded.category, products.category),
+                        size_unit = COALESCE(products.size_unit, excluded.size_unit),
+                        normalized_name = excluded.normalized_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        self.store_id,
+                        cleaned_sku,
+                        cleaned_name,
+                        brand,
+                        final_cat,
+                        size_unit,
+                        norm_name,
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+                stk = int(current_stock)
+                safe_stk = int(min_safety_stock)
+                u_cost = float(unit_cost_lkr)
+                s_price = float(selling_price_lkr)
+                cursor.execute(
+                    """
+                    INSERT INTO inventory_items (
+                        sku_id, product_name, category, current_stock, min_safety_stock,
+                        unit_cost_lkr, selling_price_lkr, expiry_date, updated_at, store_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cleaned_sku,
+                        cleaned_name,
+                        final_cat,
+                        stk,
+                        safe_stk,
+                        u_cost,
+                        s_price,
+                        final_exp,
+                        now_ts,
+                        self.store_id,
+                    ),
+                )
+                if stk > 0:
+                    cursor.execute(
+                        """
+                        INSERT INTO stock_movements (
+                            store_id, sku_id, movement_type, qty_delta,
+                            before_stock, after_stock, reference_id, notes, created_at
+                        )
+                        VALUES (?, ?, 'INITIAL_STOCK', ?, 0, ?, ?, ?, ?)
+                        """,
+                        (
+                            self.store_id,
+                            cleaned_sku,
+                            stk,
+                            stk,
+                            cleaned_sku,
+                            "Initial stock added via inventory service",
+                            now_ts,
+                        ),
+                    )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+        db_mod.record_audit_log(
+            actor=actor,
+            action="ADD_INVENTORY_ITEM",
+            entity_type="inventory",
+            entity_id=cleaned_sku,
+            status="SUCCESS",
+            details={"product_name": cleaned_name, "current_stock": stk, "unit_cost_lkr": u_cost, "selling_price_lkr": s_price},
+            store_id=self.store_id,
+            db_path=resolved_path,
+        )
+
+        record = {
+            "sku_id": cleaned_sku,
+            "product_name": cleaned_name,
+            "category": final_cat,
+            "current_stock": stk,
+            "min_safety_stock": safe_stk,
+            "unit_cost_lkr": u_cost,
+            "selling_price_lkr": s_price,
+            "expiry_date": final_exp,
+            "updated_at": now_ts,
+            "store_id": self.store_id,
+        }
+        return BusinessResult(
+            status=BusinessStatus.ZERO_STOCK if stk == 0 else BusinessStatus.FOUND,
+            entity_type="inventory",
+            data=record,
+            source="database",
+            last_updated=now_ts,
+            confidence=1.0,
+            message=f"Added {cleaned_name} ({cleaned_sku}) to inventory with {stk} units.",
+        )
+
     def get_stock_movements(self, sku_id: Optional[str] = None, limit: int = 50) -> BusinessResult:
         """Returns stock movement ledger entries for the store."""
         rows = db_mod.list_stock_movements(

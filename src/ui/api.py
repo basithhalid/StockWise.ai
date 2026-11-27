@@ -726,6 +726,58 @@ def apply_supplier_whatsapp_updates(req: SupplierApplyRequest):
     return {"applied_count": count, "status": "updated"}
 
 
+class AddInventoryItemRequest(BaseModel):
+    product_name: str = Field(..., min_length=1)
+    sku_id: Optional[str] = None
+    category: Optional[str] = "Groceries"
+    current_stock: int = Field(default=0, ge=0)
+    min_safety_stock: int = Field(default=10, ge=0)
+    unit_cost_lkr: float = Field(default=0.0, ge=0.0)
+    selling_price_lkr: float = Field(default=0.0, ge=0.0)
+    expiry_date: Optional[str] = None
+
+    @field_validator("current_stock", "min_safety_stock", mode="before")
+    @classmethod
+    def reject_bool_stock(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Stock quantities must be integers, not boolean.")
+        return value
+
+
+@app.post("/api/inventory/add")
+def add_inventory_item_endpoint(req: AddInventoryItemRequest):
+    """Adds a new product to SQLite catalog & live inventory_items after HITL confirmation."""
+    from src.domain.inventory_service import InventoryService
+    from src.domain.types import BusinessStatus
+
+    svc = InventoryService()
+    res = svc.add_inventory_item(
+        product_name=req.product_name,
+        sku_id=req.sku_id,
+        category=req.category or "Groceries",
+        current_stock=req.current_stock,
+        min_safety_stock=req.min_safety_stock,
+        unit_cost_lkr=req.unit_cost_lkr,
+        selling_price_lkr=req.selling_price_lkr,
+        expiry_date=req.expiry_date,
+        actor="merchant_chat_hitl",
+    )
+    if res.status == BusinessStatus.VALIDATION_ERROR:
+        raise HTTPException(status_code=422, detail=res.message or "Validation failed.")
+
+    live_inventory = list_inventory_items()
+    for cached_state in _LAST_ANALYZED_STATE.values():
+        if isinstance(cached_state, dict):
+            cached_state["inventory_records"] = live_inventory
+
+    return {
+        "status": res.status.value,
+        "item": res.data,
+        "message": res.message,
+        "inventory_records": live_inventory,
+    }
+
+
 @app.get("/api/expiry-promo")
 def get_expiry_promo():
     """Returns a customer-ready WhatsApp clearance promo message for expiring items."""

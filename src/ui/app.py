@@ -633,6 +633,38 @@ else:
                     with st.expander("View Masked Data Sent to AI"):
                         st.code(res["masked_prompt_preview"], language=None)
 
+        pending_write = st.session_state.get("pending_write_action")
+        if pending_write and pending_write.get("action_type") == "add_inventory_item":
+            item_draft = pending_write.get("item") or {}
+            with st.container(border=True):
+                st.markdown("#### ➕ Confirm New Inventory Item")
+                c1, c2 = st.columns(2)
+                new_name = c1.text_input("Product Name", value=str(item_draft.get("product_name") or ""), key="st_add_inv_name")
+                new_cat = c2.text_input("Category", value=str(item_draft.get("category") or "Groceries"), key="st_add_inv_cat")
+                n1, n2, n3, n4 = st.columns(4)
+                new_stk = n1.number_input("Stock", min_value=0, value=int(item_draft.get("current_stock") or 0), step=1, key="st_add_inv_stk")
+                new_safe = n2.number_input("Safety Stock", min_value=0, value=int(item_draft.get("min_safety_stock") or 10), step=1, key="st_add_inv_safe")
+                new_cost = n3.number_input("Unit Cost (LKR)", min_value=0.0, value=float(item_draft.get("unit_cost_lkr") or 0.0), step=10.0, key="st_add_inv_cost")
+                new_price = n4.number_input("Selling Price (LKR)", min_value=0.0, value=float(item_draft.get("selling_price_lkr") or 0.0), step=10.0, key="st_add_inv_price")
+                if st.button("✅ Confirm & Add to Inventory", type="primary", key="st_confirm_add_inv"):
+                    from src.domain.inventory_service import InventoryService
+                    add_res = InventoryService().add_inventory_item(
+                        product_name=new_name,
+                        sku_id=item_draft.get("sku_id") or None,
+                        category=new_cat,
+                        current_stock=int(new_stk),
+                        min_safety_stock=int(new_safe),
+                        unit_cost_lkr=float(new_cost),
+                        selling_price_lkr=float(new_price),
+                        expiry_date=item_draft.get("expiry_date") or None,
+                        actor="streamlit_chat_hitl",
+                    )
+                    if add_res.status.value in ("FOUND", "ZERO_STOCK"):
+                        st.session_state.pending_write_action = None
+                        st.success(add_res.message or "Added to inventory.")
+                    else:
+                        st.error(add_res.message or "Could not add item.")
+
         csv_export = st.session_state.get("csv_export")
         if csv_export:
             with st.container(border=True):

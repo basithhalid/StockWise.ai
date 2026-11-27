@@ -165,6 +165,15 @@ class EntityResolutionService:
 
         score = max(effective_recall * 0.88, seq_ratio * 0.82)
 
+        q_non_size = [qt for qt in q_tokens if not _SIZE_RE.fullmatch(qt)]
+        non_size_matched = sum(
+            1 for qt in q_non_size
+            if qt in cand_tokens
+            or (brand_norm and qt == brand_norm)
+            or (cat_norm and qt == cat_norm)
+            or (len(qt) >= 4 and max((SequenceMatcher(None, qt, ct).ratio() for ct in cand_tokens if len(ct) >= 4), default=0.0) >= 0.78)
+        )
+
         # Brand / category / size boosts & size mismatch penalty
         if brand_norm and brand_norm in q_tokens:
             score = min(0.95, score + 0.08)
@@ -172,9 +181,12 @@ class EntityResolutionService:
             score = min(0.92, score + 0.05)
         if q_size and cand_size:
             if q_size == cand_size:
-                score = min(0.98, score + 0.12)
+                if non_size_matched > 0 or not q_non_size:
+                    score = min(0.98, score + 0.12)
             else:
                 score = max(0.0, score - 0.18)
+        if q_non_size and non_size_matched == 0:
+            score = min(score, 0.35)
 
         return round(score, 4)
 

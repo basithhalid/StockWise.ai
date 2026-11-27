@@ -94,7 +94,7 @@ def test_copilot_read_and_write_tools_and_orchestrator_offline(tmp_path: Path, m
     monkeypatch.setenv("STOCKWISE_DB_PATH", db_path)
 
     assert len(COPILOT_READ_TOOLS) == 5
-    assert len(COPILOT_WRITE_TOOLS) == 2
+    assert len(COPILOT_WRITE_TOOLS) == 3
 
     inv_payload = json.loads(lookup_inventory_tool.invoke({"query": "SKU-001"}))
     assert inv_payload["status"] == "FOUND"
@@ -118,3 +118,36 @@ def test_copilot_read_and_write_tools_and_orchestrator_offline(tmp_path: Path, m
     assert chat_res["guardrail_triggered"] is False
     assert chat_res["intent"] == "inventory_query"
     assert len(chat_res["tools_executed"]) >= 1
+
+
+def test_add_item_to_inventory_via_chat_and_api_hitl(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.ui.api import app
+
+    db_path = _seed_store(tmp_path)
+    monkeypatch.setenv("STOCKWISE_DB_PATH", db_path)
+
+    # 1. Chat preview -> HITL pending_action without mutating DB
+    res = chat_with_stockwise_agent(
+        "Add Milo 400g to inventory, stock 20, safety 10, cost 950, price 1100",
+        {"expiry_alerts": [], "deficits": [], "overstock_items": [], "demand_trends": [], "profitability_report": [], "optimized_items": []},
+        strict_offline_mode=True,
+    )
+    assert res["intent"] == "inventory_add"
+    assert res["pending_action"]["action_type"] == "add_inventory_item"
+    assert res["pending_action"]["item"]["product_name"] == "Milo 400g"
+    assert res["pending_action"]["item"]["current_stock"] == 20
+    assert InventoryService(db_path=db_path).get_stock("Milo 400g").status.value == "NO_INVENTORY_RECORD"
+
+    # 2. Confirm via /api/inventory/add -> persisted in SQLite & visible to get_stock
+    client = TestClient(app)
+    add_res = client.post("/api/inventory/add", json=res["pending_action"]["item"])
+    assert add_res.status_code == 200
+    body = add_res.json()
+    assert body["item"]["sku_id"] == "SKU-013"
+    assert body["item"]["current_stock"] == 20
+    assert InventoryService(db_path=db_path).get_stock("Milo 400g").data["current_stock"] == 20
+
+    # 3. Duplicate prevention returns 422
+    dup_res = client.post("/api/inventory/add", json=res["pending_action"]["item"])
+    assert dup_res.status_code == 422

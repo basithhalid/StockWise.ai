@@ -1654,12 +1654,122 @@ function renderChatExecutionSection(steps, isRunning, isExpanded, modelMeta) {
     </div>`;
 }
 
-function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null, execData = null) {
+let addActionCardCounter = 0;
+
+function renderPendingAddInventoryCard(actionId, pendingAction) {
+  const item = (pendingAction && pendingAction.item) || {};
+  return `
+    <div id="${actionId}" class="mt-3 rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5 text-xs">
+      <div class="flex items-center justify-between gap-2">
+        <div class="font-bold text-slate-900">Add New Item to Inventory (Confirm Before Saving)</div>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">HITL Approval</span>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Product Name</label>
+          <input data-add-field="product_name" type="text" value="${escapedUserText(item.product_name || "")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Category</label>
+          <input data-add-field="category" type="text" value="${escapedUserText(item.category || "Groceries")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">SKU ID (Optional)</label>
+          <input data-add-field="sku_id" type="text" value="${escapedUserText(item.sku_id || "")}" placeholder="Auto" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Current Stock</label>
+          <input data-add-field="current_stock" type="number" min="0" value="${Number(item.current_stock ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Safety Stock</label>
+          <input data-add-field="min_safety_stock" type="number" min="0" value="${Number(item.min_safety_stock ?? 10)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Unit Cost (LKR)</label>
+          <input data-add-field="unit_cost_lkr" type="number" min="0" step="0.01" value="${Number(item.unit_cost_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Selling Price (LKR)</label>
+          <input data-add-field="selling_price_lkr" type="number" min="0" step="0.01" value="${Number(item.selling_price_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Expiry (YYYY-MM-DD)</label>
+          <input data-add-field="expiry_date" type="text" value="${escapedUserText(item.expiry_date || "")}" placeholder="Optional" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+      </div>
+      <div data-add-status="true" class="hidden text-xs font-medium"></div>
+      <div class="flex justify-end">
+        <button type="button" data-add-confirm="true" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition">
+          Confirm &amp; Add to Inventory
+        </button>
+      </div>
+    </div>`;
+}
+
+function wirePendingAddInventoryCard(cardEl) {
+  if (!cardEl) return;
+  const btn = cardEl.querySelector('[data-add-confirm="true"]');
+  const statusEl = cardEl.querySelector('[data-add-status="true"]');
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const val = (name) => {
+      const el = cardEl.querySelector(`[data-add-field="${name}"]`);
+      return el ? el.value.trim() : "";
+    };
+    const payload = {
+      product_name: val("product_name"),
+      category: val("category") || "Groceries",
+      sku_id: val("sku_id") || null,
+      current_stock: Number(val("current_stock") || 0),
+      min_safety_stock: Number(val("min_safety_stock") || 10),
+      unit_cost_lkr: Number(val("unit_cost_lkr") || 0),
+      selling_price_lkr: Number(val("selling_price_lkr") || 0),
+      expiry_date: val("expiry_date") || null,
+    };
+    if (!payload.product_name) {
+      if (statusEl) {
+        statusEl.textContent = "Product Name is required.";
+        statusEl.className = "text-xs font-medium text-rose-700";
+      }
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Saving...";
+    try {
+      const res = await fetch("/api/inventory/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to add inventory item.");
+      if (currentState && Array.isArray(data.inventory_records)) {
+        currentState.inventory_records = data.inventory_records;
+      }
+      if (statusEl) {
+        statusEl.textContent = data.message || `Added ${payload.product_name} (${data.item?.sku_id}).`;
+        statusEl.className = "text-xs font-medium text-emerald-700";
+      }
+      btn.textContent = "Added to Inventory";
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = err.message;
+        statusEl.className = "text-xs font-medium text-rose-700";
+      }
+      btn.disabled = false;
+      btn.textContent = "Confirm & Add to Inventory";
+    }
+  });
+}
+
+function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null, execData = null, pendingAction = null) {
   const container = document.getElementById("chat-messages");
   if (!container) return null;
 
   const wrapper = document.createElement("div");
   let cardId = null;
+  let addActionId = null;
   if (role === "user") {
     wrapper.className = "flex items-start justify-end gap-3";
     wrapper.innerHTML = `
@@ -1676,6 +1786,11 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
       pendingReceiptsByCardId.set(cardId, pendingReceipt);
       receiptCardHtml = renderPendingReceiptCard(cardId, pendingReceipt);
     }
+    let addActionHtml = "";
+    if (pendingAction && pendingAction.action_type === "add_inventory_item") {
+      addActionId = `add-inv-card-${++addActionCardCounter}`;
+      addActionHtml = renderPendingAddInventoryCard(addActionId, pendingAction);
+    }
     const csvExportHtml = csvExport ? renderCsvExportCard(csvExport) : "";
     const execHtml = execData
       ? renderChatExecutionSection(execData.steps, execData.isRunning, execData.isExpanded, execData.modelMeta)
@@ -1689,6 +1804,7 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
         ${execHtml}
         <div>${formatChatMarkdown(text)}</div>
         ${receiptCardHtml}
+        ${addActionHtml}
         ${csvExportHtml}
       </div>`;
   }
@@ -1697,6 +1813,9 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
   if (cardId && pendingReceipt) {
     const cardEl = document.getElementById(cardId);
     wirePendingReceiptCard(cardEl, cardId, pendingReceipt);
+  }
+  if (addActionId && pendingAction) {
+    wirePendingAddInventoryCard(document.getElementById(addActionId));
   }
   if (execData) {
     const wireExecToggle = (hostRoot) => {
@@ -1878,7 +1997,8 @@ async function submitChatMessage(message) {
       Boolean(finalData.guardrail_triggered),
       finalData.pending_receipt || null,
       finalData.csv_export || null,
-      collapsedExecData
+      collapsedExecData,
+      finalData.pending_action || null
     );
     chatHistory.push({ role: "assistant", content: reply });
     updatePrivacyPill(finalData.privacy_mode);
