@@ -22,24 +22,18 @@ _IN_STOCK_PHRASES = ("back in stock", "in stock", "available")
 def _identify_supplier(
     lower_text: str, suppliers: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    """Selects the supplier that best matches tokens, fuzzy tokens, or ID in the WhatsApp message."""
+    """Selects the supplier that best matches tokens, fuzzy tokens, or ID via EntityResolutionService."""
     if not suppliers:
         return None
-    msg_words = [w for w in re.split(r"\W+", lower_text) if len(w) >= 4]
+    from src.domain.entity_resolution import EntityResolutionService
+
+    resolver = EntityResolutionService()
     best_sup: Optional[Dict[str, Any]] = None
     best_score = 0.0
     for sup in suppliers:
-        sname_tokens = [w for w in re.split(r"\W+", sup["supplier_name"].lower()) if len(w) >= 4]
-        score = 0.0
-        for tok in sname_tokens:
-            if tok in lower_text:
-                score += 1.0
-            elif any(SequenceMatcher(None, tok, mw).ratio() >= 0.78 for mw in msg_words):
-                score += 0.8
-        if sup["supplier_id"].lower() in lower_text:
-            score += 2.0
-        if score > best_score:
-            best_score = score
+        sc = resolver.score_supplier_candidate(lower_text, sup)
+        if sc > best_score:
+            best_score = sc
             best_sup = sup
     return best_sup if best_score > 0.0 else None
 
@@ -64,24 +58,18 @@ def _build_sku_catalog(inventory_records: List[Dict[str, Any]]) -> List[Dict[str
 def _match_sku_in_clause(
     cl_low: str, sku_catalog: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    """Finds the best-matching SKU for a single clause via SKU ID, substring, or fuzzy token match."""
-    cl_words = [w for w in re.split(r"\W+", cl_low) if len(w) >= 3]
-    matched_sku = None
-    best_match_hits = 0
+    """Finds the best-matching SKU for a single clause via centralized EntityResolutionService."""
+    from src.domain.entity_resolution import EntityResolutionService
 
+    resolver = EntityResolutionService()
+    best_sku: Optional[Dict[str, Any]] = None
+    best_score = 0.0
     for sku_info in sku_catalog:
-        sku_id_low = sku_info["sku_id"].lower()
-        if re.search(rf"\b{re.escape(sku_id_low)}\b", cl_low):
-            return sku_info
-        hits = 0
-        for pt in sku_info["tokens"]:
-            if pt in cl_low or any(SequenceMatcher(None, pt, cw).ratio() >= 0.80 for cw in cl_words):
-                hits += 1
-        if hits > best_match_hits:
-            best_match_hits = hits
-            matched_sku = sku_info
-
-    return matched_sku
+        sc = resolver.score_product_candidate(cl_low, sku_info)
+        if sc > best_score:
+            best_score = sc
+            best_sku = sku_info
+    return best_sku if best_score >= 0.25 else None
 
 
 def _parse_clause_status_and_price(

@@ -122,33 +122,21 @@ def _feedback_targets_qty_override(
 
 
 def _match_supplier_in_clause(clause_lower: str, suppliers: List[Tuple[str, str]]) -> Optional[str]:
-    """Matches a supplier ID or supplier name inside a feedback clause."""
-    clause_words = [w for w in re.split(r"\W+", clause_lower) if len(w) >= 3]
+    """Matches a supplier ID or supplier name inside a feedback clause via EntityResolutionService."""
+    from src.domain.entity_resolution import EntityResolutionService
+
+    resolver = EntityResolutionService()
     best_sup_id: Optional[str] = None
-    best_score = 0
-
+    best_score = 0.0
     for sup_id, sup_name in suppliers:
-        score = 0
-        if sup_id and re.search(rf"\b{re.escape(sup_id.lower())}\b", clause_lower):
-            score += 10
-
-        raw_words = [w for w in re.split(r"\W+", sup_name.lower()) if len(w) >= 3]
-        specific_words = [w for w in raw_words if w not in _SUPPLIER_GENERIC_TOKENS]
-        target_words = specific_words or raw_words
-
-        for sw in target_words:
-            if sw in clause_words or any(SequenceMatcher(None, sw, cw).ratio() >= 0.85 for cw in clause_words):
-                score += 3 if sw in specific_words else 1
-
-        for gw in raw_words:
-            if gw in _SUPPLIER_GENERIC_TOKENS and gw in clause_words:
-                score += 1
-
-        if score > best_score:
-            best_score = score
+        sc = resolver.score_supplier_candidate(
+            clause_lower,
+            {"supplier_id": sup_id, "supplier_name": sup_name},
+        )
+        if sc > best_score:
+            best_score = sc
             best_sup_id = sup_id
-
-    return best_sup_id if best_score >= 3 else None
+    return best_sup_id if best_score >= 0.45 else None
 
 
 def extract_standing_rules_from_feedback(

@@ -8,11 +8,40 @@ import json
 import math
 import numbers
 import os
+import re
 import sqlite3
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 
 DB_PATH = "stockwise.db"
+DEFAULT_STORE_ID = "default_store"
+
+_SIZE_UNIT_PATTERN = re.compile(
+    r"\b(\d+(?:\.\d+)?\s*(?:kg|g|ml|l|ltr|pcs|packs?|units?|s))\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_entity_text(text: str) -> str:
+    """Normalizes product/supplier/alias text for deterministic matching."""
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", str(text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_product_metadata(product_name: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extracts leading brand token and size/unit suffix without hardcoded brand lists."""
+    name = str(product_name or "").strip()
+    if not name:
+        return None, None
+    size_matches = _SIZE_UNIT_PATTERN.findall(name)
+    size_unit = re.sub(r"\s+", "", size_matches[-1].lower()) if size_matches else None
+    words = [w for w in re.split(r"\s+", name) if w]
+    brand: Optional[str] = None
+    if words:
+        first_clean = re.sub(r"[^A-Za-z0-9&'-]", "", words[0])
+        if first_clean and not _SIZE_UNIT_PATTERN.fullmatch(first_clean):
+            brand = first_clean
+    return brand, size_unit
 
 
 class OrderConflictError(ValueError):
@@ -182,6 +211,95 @@ def init_db(db_path: Optional[str] = None):
                        CREATE INDEX IF NOT EXISTS idx_sales_records_date
                        ON sales_records(date ASC, sku_id ASC);
                        """)
+
+        # Backward-compatible additive store_id isolation across existing tables
+        for table_name in (
+            "inventory_items",
+            "sales_records",
+            "suppliers",
+            "supplier_items",
+            "purchase_orders",
+            "merchant_rules",
+            "order_feedback_outcomes",
+        ):
+            try:
+                cursor.execute(
+                    f"ALTER TABLE {table_name} ADD COLUMN store_id TEXT NOT NULL DEFAULT '{DEFAULT_STORE_ID}';"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS products
+                       (
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           sku_id TEXT NOT NULL,
+                           product_name TEXT NOT NULL,
+                           brand TEXT,
+                           category TEXT,
+                           size_unit TEXT,
+                           normalized_name TEXT NOT NULL,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           PRIMARY KEY (store_id, sku_id)
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS product_aliases
+                       (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           sku_id TEXT NOT NULL,
+                           alias TEXT NOT NULL,
+                           normalized_alias TEXT NOT NULL,
+                           UNIQUE (store_id, sku_id, normalized_alias)
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS stock_movements
+                       (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           sku_id TEXT NOT NULL,
+                           movement_type TEXT NOT NULL,
+                           qty_delta INTEGER NOT NULL,
+                           before_stock INTEGER NOT NULL,
+                           after_stock INTEGER NOT NULL,
+                           reference_id TEXT,
+                           notes TEXT,
+                           created_at TEXT NOT NULL
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS audit_logs
+                       (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           actor TEXT NOT NULL,
+                           action TEXT NOT NULL,
+                           entity_type TEXT NOT NULL,
+                           entity_id TEXT,
+                           status TEXT NOT NULL,
+                           details_json TEXT,
+                           created_at TEXT NOT NULL
+                       );
+                       """)
+
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_inventory_store_sku ON inventory_items(store_id, sku_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_sales_store_date ON sales_records(store_id, date ASC, sku_id ASC);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suppliers_store ON suppliers(store_id, supplier_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_supplier_items_store_sku ON supplier_items(store_id, sku_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_po_store_id ON purchase_orders(store_id, po_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rules_store_sku ON merchant_rules(store_id, sku_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_products_store_norm ON products(store_id, normalized_name);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_aliases_store_norm ON product_aliases(store_id, normalized_alias);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_stock_movements_store_sku ON stock_movements(store_id, sku_id, created_at DESC, id DESC);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_store_created ON audit_logs(store_id, created_at DESC, id DESC);")
+
+        _backfill_products_from_inventory(cursor)
 
         conn.commit()
 
@@ -483,25 +601,70 @@ def prepare_sales_rows(records: List[Dict[str, Any]]) -> List[Tuple[str, str, in
     return [(d, s, aggregated[(d, s)]) for (d, s) in sorted(aggregated.keys())]
 
 
+def _backfill_products_from_inventory(cursor: sqlite3.Cursor) -> None:
+    """Idempotently backfills normalized product catalog rows from existing inventory_items."""
+    rows = cursor.execute(
+        """
+        SELECT COALESCE(store_id, ?) AS store_id, sku_id, product_name, category, updated_at
+        FROM inventory_items
+        """,
+        (DEFAULT_STORE_ID,),
+    ).fetchall()
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for store_id, sku_id, product_name, category, updated_at in rows:
+        brand, size_unit = parse_product_metadata(product_name)
+        norm_name = normalize_entity_text(product_name)
+        ts = updated_at or now_ts
+        cursor.execute(
+            """
+            INSERT INTO products (
+                store_id, sku_id, product_name, brand, category, size_unit,
+                normalized_name, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(store_id, sku_id) DO UPDATE SET
+                product_name = excluded.product_name,
+                brand = COALESCE(products.brand, excluded.brand),
+                category = COALESCE(excluded.category, products.category),
+                size_unit = COALESCE(products.size_unit, excluded.size_unit),
+                normalized_name = excluded.normalized_name,
+                updated_at = excluded.updated_at
+            """,
+            (
+                store_id or DEFAULT_STORE_ID,
+                sku_id,
+                product_name,
+                brand,
+                category,
+                size_unit,
+                norm_name,
+                ts,
+                ts,
+            ),
+        )
+
+
 def _write_inventory_rows(
     cursor: sqlite3.Cursor,
     sanitized_rows: List[Tuple[Any, ...]],
     normalized_source: Optional[str],
+    store_id: str = DEFAULT_STORE_ID,
 ) -> None:
-    """Replaces inventory_items rows and optional inventory_source metadata using an open cursor."""
-    cursor.execute("DELETE FROM inventory_items")
+    """Replaces inventory_items rows for store_id, syncs products catalog, and updates metadata."""
+    cursor.execute("DELETE FROM inventory_items WHERE store_id = ?", (store_id,))
     if sanitized_rows:
         cursor.executemany(
             """
             INSERT INTO inventory_items (
                 sku_id, product_name, category, current_stock,
                 min_safety_stock, unit_cost_lkr, selling_price_lkr,
-                expiry_date, updated_at
+                expiry_date, updated_at, store_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            sanitized_rows,
+            [(*row, store_id) for row in sanitized_rows],
         )
+    _backfill_products_from_inventory(cursor)
     if normalized_source is not None:
         _upsert_metadata_value(cursor, "inventory_source", normalized_source)
 
@@ -857,6 +1020,47 @@ def receive_purchase_order(
                         (receipt_date, sku_id, sold_since_order),
                     )
                     sales_rows_written += 1
+                    mid_stock = max(0, before_stock - sold_since_order)
+                    cursor.execute(
+                        """
+                        INSERT INTO stock_movements (
+                            store_id, sku_id, movement_type, qty_delta,
+                            before_stock, after_stock, reference_id, notes, created_at
+                        )
+                        VALUES (?, ?, 'SALE', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            DEFAULT_STORE_ID,
+                            sku_id,
+                            -sold_since_order,
+                            before_stock,
+                            mid_stock,
+                            cleaned_po_id,
+                            "Sold between PO approval and receipt",
+                            received_at,
+                        ),
+                    )
+                if received_qty > 0:
+                    pre_recv_stock = max(0, before_stock - sold_since_order)
+                    cursor.execute(
+                        """
+                        INSERT INTO stock_movements (
+                            store_id, sku_id, movement_type, qty_delta,
+                            before_stock, after_stock, reference_id, notes, created_at
+                        )
+                        VALUES (?, ?, 'RECEIPT', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            DEFAULT_STORE_ID,
+                            sku_id,
+                            received_qty,
+                            pre_recv_stock,
+                            after_stock,
+                            cleaned_po_id,
+                            f"PO {cleaned_po_id} delivery received",
+                            received_at,
+                        ),
+                    )
                 updated_items.append(
                     {
                         "sku_id": sku_id,
@@ -867,6 +1071,20 @@ def receive_purchase_order(
                         "after_stock": after_stock,
                     }
                 )
+            cursor.execute(
+                """
+                INSERT INTO audit_logs (
+                    store_id, actor, action, entity_type, entity_id, status, details_json, created_at
+                )
+                VALUES (?, 'merchant', 'RECEIVE_PURCHASE_ORDER', 'purchase_order', ?, 'SUCCESS', ?, ?)
+                """,
+                (
+                    DEFAULT_STORE_ID,
+                    cleaned_po_id,
+                    json.dumps({"updated_items": len(updated_items), "sales_rows_written": sales_rows_written}),
+                    received_at,
+                ),
+            )
             conn.commit()
         except BaseException:
             if conn.in_transaction:
@@ -1145,3 +1363,209 @@ def list_feedback_outcomes(
                 counts[sku] = seen + 1
                 results.append(item)
         return results
+
+
+def record_audit_log(
+    *,
+    action: str,
+    entity_type: str,
+    entity_id: Optional[str] = None,
+    status: str = "SUCCESS",
+    actor: str = "system",
+    details: Optional[Dict[str, Any]] = None,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> None:
+    """Appends an immutable audit log entry for read/write accountability."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    store_id, actor, action, entity_type, entity_id, status, details_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    store_id,
+                    actor,
+                    action,
+                    entity_type,
+                    entity_id,
+                    status,
+                    json.dumps(details or {}),
+                    now_ts,
+                ),
+            )
+
+
+def list_audit_logs(
+    limit: int = 50,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists newest-first audit log entries for a store."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT id, store_id, actor, action, entity_type, entity_id, status, details_json, created_at
+            FROM audit_logs
+            WHERE store_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (store_id, max(1, int(limit))),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            raw_details = d.pop("details_json", None)
+            d["details"] = json.loads(raw_details) if raw_details else {}
+            out.append(d)
+        return out
+
+
+def list_products(
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists all catalog products for a store ordered by sku_id ASC."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT store_id, sku_id, product_name, brand, category, size_unit,
+                   normalized_name, created_at, updated_at
+            FROM products
+            WHERE store_id = ?
+            ORDER BY sku_id ASC
+            """,
+            (store_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_product_aliases(
+    sku_id: Optional[str] = None,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists product aliases for a store (optionally filtered by sku_id)."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        if sku_id:
+            rows = conn.execute(
+                """
+                SELECT id, store_id, sku_id, alias, normalized_alias
+                FROM product_aliases
+                WHERE store_id = ? AND sku_id = ?
+                ORDER BY id ASC
+                """,
+                (store_id, sku_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, store_id, sku_id, alias, normalized_alias
+                FROM product_aliases
+                WHERE store_id = ?
+                ORDER BY sku_id ASC, id ASC
+                """,
+                (store_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def add_product_alias(
+    sku_id: str,
+    alias: str,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Registers a normalized product alias for a SKU."""
+    cleaned_sku = str(sku_id or "").strip()
+    cleaned_alias = str(alias or "").strip()
+    norm_alias = normalize_entity_text(cleaned_alias)
+    if not cleaned_sku or not norm_alias:
+        raise ValueError("sku_id and alias must be non-empty.")
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO product_aliases (store_id, sku_id, alias, normalized_alias)
+                VALUES (?, ?, ?, ?)
+                """,
+                (store_id, cleaned_sku, cleaned_alias, norm_alias),
+            )
+    return {"store_id": store_id, "sku_id": cleaned_sku, "alias": cleaned_alias, "normalized_alias": norm_alias}
+
+
+def list_stock_movements(
+    sku_id: Optional[str] = None,
+    limit: int = 50,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists newest-first stock movement ledger entries for a store."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        if sku_id:
+            rows = conn.execute(
+                """
+                SELECT id, store_id, sku_id, movement_type, qty_delta,
+                       before_stock, after_stock, reference_id, notes, created_at
+                FROM stock_movements
+                WHERE store_id = ? AND sku_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (store_id, sku_id, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, store_id, sku_id, movement_type, qty_delta,
+                       before_stock, after_stock, reference_id, notes, created_at
+                FROM stock_movements
+                WHERE store_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (store_id, max(1, int(limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_suppliers(
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists all suppliers for a store."""
+    resolved_path = _resolve_db_path(db_path)
+    ensure_suppliers_seeded("data/sample_suppliers.json", resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT supplier_id, supplier_name, delivery_days, lead_time_days, store_id
+            FROM suppliers
+            WHERE store_id = ?
+            ORDER BY supplier_id ASC
+            """,
+            (store_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
