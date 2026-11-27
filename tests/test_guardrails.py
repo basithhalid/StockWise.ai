@@ -977,6 +977,23 @@ def test_chat_csv_export_intent_triggers_zero_cloud_and_bypasses_non_export(tmp_
     ):
         assert orchestrator._detect_and_build_csv_export_preview(non_export, {}) is None
 
+    # Natural word-order variants ("report for sales and inventory", single-domain report)
+    for export_prompt in (
+        "generate report for sales and inventory",
+        "create a report on inventory and sales",
+        "generate inventory report",
+        "generate sales report",
+    ):
+        res_variant = orchestrator.chat_with_stockwise_agent(
+            message=export_prompt,
+            state={},
+            strict_offline_mode=False,
+        )
+        assert res_variant["privacy_mode"] == "LOCAL_CSV_EXPORT", f"Failed export match for {export_prompt!r}"
+        assert res_variant["csv_export"] is not None
+        assert res_variant["csv_export"]["inventory_url"] == "/api/export/inventory.csv"
+        assert res_variant["csv_export"]["sales_url"] == "/api/export/sales.csv"
+
     # Partial non-empty tables: inventory only (sales empty) -> sales_url is None
     inv_only_db = str(tmp_path / "inv_only_export.db")
     monkeypatch.setenv("STOCKWISE_DB_PATH", inv_only_db)

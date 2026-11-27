@@ -97,7 +97,11 @@ _CSV_EXPORT_EXPLICIT_VERB_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _CSV_EXPORT_TARGET_PATTERN = re.compile(
-    r"(?:\bcsvs?\b|\b(?:sales\s+and\s+inventory|inventory\s+and\s+sales)\b(?:\s+\w+){0,2}\s+\b(?:files?|sheets?|reports?|snapshots?|exports?)\b)",
+    r"(?:"
+    r"\bcsvs?\b"
+    r"|\b(?:sales(?:\s+and\s+inventory)?|inventory(?:\s+and\s+sales)?)\b(?:\s+\w+){0,2}\s+\b(?:files?|sheets?|reports?|snapshots?|exports?)\b"
+    r"|\b(?:files?|sheets?|reports?|snapshots?|exports?)\b(?:\s+(?:for|of|on|about|covering))?(?:\s+\w+){0,2}\s+\b(?:sales(?:\s+and\s+inventory)?|inventory(?:\s+and\s+sales)?)\b"
+    r")",
     re.IGNORECASE,
 )
 _CSV_EXPORT_DOMAIN_PATTERN = re.compile(
