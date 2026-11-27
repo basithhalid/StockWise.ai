@@ -255,9 +255,10 @@ class InventoryService:
         unit_cost_lkr: float = 0.0,
         selling_price_lkr: float = 0.0,
         expiry_date: Optional[str] = None,
+        supplier_assignment: Optional[Dict[str, Any]] = None,
         actor: str = "merchant",
     ) -> BusinessResult:
-        """Atomically registers a new product (if needed) and inserts it into inventory_items."""
+        """Atomically registers a new product (if needed), inserts into inventory_items, and optionally links a supplier."""
         cleaned_name = str(product_name or "").strip()
         if not cleaned_name:
             return BusinessResult(
@@ -279,6 +280,92 @@ class InventoryService:
                     confidence=0.0,
                     message=f"{fname} must be non-negative.",
                 )
+
+        # Validate optional supplier assignment upfront before opening write transaction
+        valid_days = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"}
+        sup_mode = "none"
+        sup_id = ""
+        sup_name = ""
+        sup_days: List[str] = []
+        sup_lead = 1
+        sup_price = 0.0
+        sup_moq = 1
+        sup_in_stock = True
+        if supplier_assignment and str(supplier_assignment.get("mode") or "none").strip().lower() != "none":
+            sup_mode = str(supplier_assignment.get("mode") or "").strip().lower()
+            if sup_mode not in ("existing", "new"):
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="supplier",
+                    confidence=0.0,
+                    message="supplier_assignment.mode must be 'none', 'existing', or 'new'.",
+                )
+            sup_id = str(supplier_assignment.get("supplier_id") or "").strip().upper()
+            if not sup_id:
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="supplier",
+                    confidence=0.0,
+                    message="supplier_id is required when assigning a supplier.",
+                )
+            raw_price = supplier_assignment.get("unit_price_lkr")
+            raw_moq = supplier_assignment.get("moq")
+            if raw_price is None or isinstance(raw_price, bool) or float(raw_price) <= 0.0:
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="supplier",
+                    confidence=0.0,
+                    message="Supplier unit_price_lkr must be greater than 0.",
+                )
+            if raw_moq is None or isinstance(raw_moq, bool) or int(raw_moq) < 1:
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="supplier",
+                    confidence=0.0,
+                    message="Supplier moq must be an integer >= 1.",
+                )
+            sup_price = float(raw_price)
+            sup_moq = int(raw_moq)
+            sup_in_stock = bool(supplier_assignment.get("in_stock", True))
+
+            if sup_mode == "new":
+                sup_name = str(supplier_assignment.get("supplier_name") or "").strip()
+                if not sup_name:
+                    return BusinessResult(
+                        status=BusinessStatus.VALIDATION_ERROR,
+                        entity_type="supplier",
+                        confidence=0.0,
+                        message="supplier_name is required when adding a new supplier.",
+                    )
+                raw_days = supplier_assignment.get("delivery_days")
+                if isinstance(raw_days, str):
+                    raw_days = [d.strip() for d in raw_days.split(",") if d.strip()]
+                if not isinstance(raw_days, list) or not raw_days:
+                    return BusinessResult(
+                        status=BusinessStatus.VALIDATION_ERROR,
+                        entity_type="supplier",
+                        confidence=0.0,
+                        message="delivery_days must be a non-empty list of weekdays (e.g. Monday, Thursday).",
+                    )
+                norm_days = [d.strip().capitalize() for d in raw_days if str(d).strip()]
+                invalid_days = [d for d in norm_days if d not in valid_days]
+                if invalid_days:
+                    return BusinessResult(
+                        status=BusinessStatus.VALIDATION_ERROR,
+                        entity_type="supplier",
+                        confidence=0.0,
+                        message=f"Invalid delivery_days: {', '.join(invalid_days)}.",
+                    )
+                sup_days = list(dict.fromkeys(norm_days))
+                raw_lead = supplier_assignment.get("lead_time_days")
+                if raw_lead is None or isinstance(raw_lead, bool) or int(raw_lead) < 0:
+                    return BusinessResult(
+                        status=BusinessStatus.VALIDATION_ERROR,
+                        entity_type="supplier",
+                        confidence=0.0,
+                        message="lead_time_days must be an integer >= 0.",
+                    )
+                sup_lead = int(raw_lead)
 
         norm_name = db_mod.normalize_entity_text(cleaned_name)
         brand, size_unit = db_mod.parse_product_metadata(cleaned_name)
@@ -392,6 +479,63 @@ class InventoryService:
                             "Initial stock added via inventory service",
                             now_ts,
                         ),
+                    )
+                if sup_mode == "existing":
+                    sup_row = cursor.execute(
+                        "SELECT supplier_id FROM suppliers WHERE store_id = ? AND supplier_id = ?",
+                        (self.store_id, sup_id),
+                    ).fetchone()
+                    if sup_row is None:
+                        conn.rollback()
+                        return BusinessResult(
+                            status=BusinessStatus.NOT_FOUND,
+                            entity_type="supplier",
+                            confidence=0.0,
+                            message=f"Supplier '{sup_id}' does not exist.",
+                        )
+                    cursor.execute(
+                        """
+                        INSERT INTO supplier_items (
+                            supplier_id, sku_id, unit_price_lkr, moq, in_stock, store_id, supplier_product_name
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(supplier_id, sku_id) DO UPDATE SET
+                            unit_price_lkr = excluded.unit_price_lkr,
+                            moq = excluded.moq,
+                            in_stock = excluded.in_stock,
+                            store_id = excluded.store_id,
+                            supplier_product_name = excluded.supplier_product_name
+                        """,
+                        (sup_id, cleaned_sku, sup_price, sup_moq, 1 if sup_in_stock else 0, self.store_id, cleaned_name),
+                    )
+                elif sup_mode == "new":
+                    dup_sup = cursor.execute(
+                        "SELECT supplier_id FROM suppliers WHERE store_id = ? AND supplier_id = ?",
+                        (self.store_id, sup_id),
+                    ).fetchone()
+                    if dup_sup is not None:
+                        conn.rollback()
+                        return BusinessResult(
+                            status=BusinessStatus.VALIDATION_ERROR,
+                            entity_type="supplier",
+                            confidence=0.0,
+                            message=f"Supplier ID '{sup_id}' already exists. Choose 'existing' or a new supplier_id.",
+                        )
+                    cursor.execute(
+                        """
+                        INSERT INTO suppliers (supplier_id, supplier_name, delivery_days, lead_time_days, store_id)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (sup_id, sup_name, ",".join(sup_days), sup_lead, self.store_id),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO supplier_items (
+                            supplier_id, sku_id, unit_price_lkr, moq, in_stock, store_id, supplier_product_name
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (sup_id, cleaned_sku, sup_price, sup_moq, 1 if sup_in_stock else 0, self.store_id, cleaned_name),
                     )
                 conn.commit()
             except BaseException:

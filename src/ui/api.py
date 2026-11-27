@@ -746,13 +746,30 @@ class AddInventoryItemRequest(BaseModel):
     unit_cost_lkr: float = Field(default=0.0, ge=0.0)
     selling_price_lkr: float = Field(default=0.0, ge=0.0)
     expiry_date: Optional[str] = None
+    supplier_mode: str = Field(default="none")
+    supplier_id: Optional[str] = None
+    supplier_name: Optional[str] = None
+    delivery_days: Optional[List[str]] = None
+    lead_time_days: Optional[int] = Field(default=1, ge=0)
+    supplier_unit_price_lkr: Optional[float] = None
+    moq: Optional[int] = Field(default=1, ge=1)
+    in_stock: bool = True
 
-    @field_validator("current_stock", "min_safety_stock", mode="before")
+    @field_validator("current_stock", "min_safety_stock", "lead_time_days", "moq", mode="before")
     @classmethod
-    def reject_bool_stock(cls, value: Any) -> Any:
+    def reject_bool_ints(cls, value: Any) -> Any:
         if isinstance(value, bool):
-            raise ValueError("Stock quantities must be integers, not boolean.")
+            raise ValueError("Numeric quantities must be integers, not boolean.")
         return value
+
+
+@app.get("/api/suppliers")
+def list_suppliers_endpoint():
+    """Returns all suppliers currently stored in SQLite for the active store."""
+    from src.backend.db import list_suppliers
+
+    _ensure_seeded()
+    return {"suppliers": list_suppliers()}
 
 
 @app.post("/api/inventory/add")
@@ -760,6 +777,20 @@ def add_inventory_item_endpoint(req: AddInventoryItemRequest):
     """Adds a new product to SQLite catalog & live inventory_items after HITL confirmation."""
     from src.domain.inventory_service import InventoryService
     from src.domain.types import BusinessStatus
+
+    supplier_assignment = None
+    mode = (req.supplier_mode or "none").strip().lower()
+    if mode != "none":
+        supplier_assignment = {
+            "mode": mode,
+            "supplier_id": req.supplier_id,
+            "supplier_name": req.supplier_name,
+            "delivery_days": req.delivery_days,
+            "lead_time_days": req.lead_time_days,
+            "unit_price_lkr": req.supplier_unit_price_lkr if req.supplier_unit_price_lkr is not None else req.unit_cost_lkr,
+            "moq": req.moq,
+            "in_stock": req.in_stock,
+        }
 
     svc = InventoryService()
     res = svc.add_inventory_item(
@@ -771,9 +802,10 @@ def add_inventory_item_endpoint(req: AddInventoryItemRequest):
         unit_cost_lkr=req.unit_cost_lkr,
         selling_price_lkr=req.selling_price_lkr,
         expiry_date=req.expiry_date,
+        supplier_assignment=supplier_assignment,
         actor="merchant_chat_hitl",
     )
-    if res.status == BusinessStatus.VALIDATION_ERROR:
+    if res.status in (BusinessStatus.VALIDATION_ERROR, BusinessStatus.NOT_FOUND):
         raise HTTPException(status_code=422, detail=res.message or "Validation failed.")
 
     live_inventory = list_inventory_items()

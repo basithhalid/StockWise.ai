@@ -1739,6 +1739,54 @@ function renderPendingAddInventoryCard(actionId, pendingAction) {
           <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Expiry (YYYY-MM-DD)</label>
           <input data-add-field="expiry_date" type="text" value="${escapedUserText(item.expiry_date || "")}" placeholder="Optional" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Assignment</label>
+          <select data-add-field="supplier_mode" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs">
+            <option value="none">No Supplier Yet</option>
+            <option value="existing">Existing Supplier</option>
+            <option value="new">New Supplier</option>
+          </select>
+        </div>
+      </div>
+      <div data-add-sup-existing="true" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-blue-200">
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Select Supplier</label>
+          <select data-add-field="existing_supplier_id" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs"></select>
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR)</label>
+          <input data-add-field="existing_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ</label>
+          <input data-add-field="existing_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+      </div>
+      <div data-add-sup-new="true" class="hidden grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-blue-200">
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">New Supplier ID *</label>
+          <input data-add-field="new_supplier_id" type="text" placeholder="e.g. SUP-03" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Name *</label>
+          <input data-add-field="new_supplier_name" type="text" placeholder="e.g. Lanka Foods" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Delivery Days *</label>
+          <input data-add-field="new_delivery_days" type="text" placeholder="Monday, Thursday" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Lead Time (Days) *</label>
+          <input data-add-field="new_lead_time_days" type="number" min="0" value="2" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR) *</label>
+          <input data-add-field="new_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
+        <div>
+          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ *</label>
+          <input data-add-field="new_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+        </div>
       </div>
       <div data-add-status="true" class="hidden text-xs font-medium"></div>
       <div class="flex justify-end">
@@ -1753,12 +1801,36 @@ function wirePendingAddInventoryCard(cardEl) {
   if (!cardEl) return;
   const btn = cardEl.querySelector('[data-add-confirm="true"]');
   const statusEl = cardEl.querySelector('[data-add-status="true"]');
+  const modeSel = cardEl.querySelector('[data-add-field="supplier_mode"]');
+  const exBox = cardEl.querySelector('[data-add-sup-existing="true"]');
+  const newBox = cardEl.querySelector('[data-add-sup-new="true"]');
+  const exSel = cardEl.querySelector('[data-add-field="existing_supplier_id"]');
+
+  if (modeSel) {
+    modeSel.addEventListener("change", async () => {
+      const m = modeSel.value;
+      if (exBox) exBox.classList.toggle("hidden", m !== "existing");
+      if (newBox) newBox.classList.toggle("hidden", m !== "new");
+      if (m === "existing" && exSel && exSel.options.length === 0) {
+        try {
+          const r = await fetch("/api/suppliers");
+          const d = await r.json();
+          const sups = d.suppliers || [];
+          exSel.innerHTML = sups.length
+            ? sups.map((s) => `<option value="${escapedUserText(s.supplier_id)}">${escapedUserText(s.supplier_id)} — ${escapedUserText(s.supplier_name)}</option>`).join("")
+            : `<option value="">No suppliers in DB</option>`;
+        } catch (e) {}
+      }
+    });
+  }
+
   if (!btn) return;
   btn.addEventListener("click", async () => {
     const val = (name) => {
       const el = cardEl.querySelector(`[data-add-field="${name}"]`);
       return el ? el.value.trim() : "";
     };
+    const supMode = val("supplier_mode") || "none";
     const payload = {
       product_name: val("product_name"),
       category: val("category") || "Groceries",
@@ -1768,13 +1840,35 @@ function wirePendingAddInventoryCard(cardEl) {
       unit_cost_lkr: Number(val("unit_cost_lkr") || 0),
       selling_price_lkr: Number(val("selling_price_lkr") || 0),
       expiry_date: val("expiry_date") || null,
+      supplier_mode: supMode,
     };
-    if (!payload.product_name) {
+    const showErr = (msg) => {
       if (statusEl) {
-        statusEl.textContent = "Product Name is required.";
+        statusEl.textContent = msg;
         statusEl.className = "text-xs font-medium text-rose-700";
       }
-      return;
+    };
+    if (!payload.product_name) return showErr("Product Name is required.");
+    if (supMode === "existing") {
+      payload.supplier_id = val("existing_supplier_id");
+      payload.supplier_unit_price_lkr = Number(val("existing_unit_price") || 0);
+      payload.moq = Number(val("existing_moq") || 0);
+      if (!payload.supplier_id) return showErr("Please select an existing supplier.");
+      if (!(payload.supplier_unit_price_lkr > 0)) return showErr("Wholesale Price must be greater than 0.");
+      if (!Number.isInteger(payload.moq) || payload.moq < 1) return showErr("MOQ must be an integer >= 1.");
+    } else if (supMode === "new") {
+      payload.supplier_id = val("new_supplier_id");
+      payload.supplier_name = val("new_supplier_name");
+      const daysRaw = val("new_delivery_days");
+      payload.delivery_days = daysRaw ? daysRaw.split(",").map((d) => d.trim()).filter(Boolean) : [];
+      payload.lead_time_days = Number(val("new_lead_time_days"));
+      payload.supplier_unit_price_lkr = Number(val("new_unit_price") || 0);
+      payload.moq = Number(val("new_moq") || 0);
+      if (!payload.supplier_id || !payload.supplier_name) return showErr("New Supplier ID and Supplier Name are required.");
+      if (payload.delivery_days.length === 0) return showErr("Delivery Days are required (e.g. Monday, Thursday).");
+      if (!Number.isInteger(payload.lead_time_days) || payload.lead_time_days < 0) return showErr("Lead Time must be an integer >= 0.");
+      if (!(payload.supplier_unit_price_lkr > 0)) return showErr("Wholesale Price must be greater than 0.");
+      if (!Number.isInteger(payload.moq) || payload.moq < 1) return showErr("MOQ must be an integer >= 1.");
     }
     btn.disabled = true;
     btn.textContent = "Saving...";

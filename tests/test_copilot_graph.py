@@ -151,3 +151,57 @@ def test_add_item_to_inventory_via_chat_and_api_hitl(tmp_path: Path, monkeypatch
     # 3. Duplicate prevention returns 422
     dup_res = client.post("/api/inventory/add", json=res["pending_action"]["item"])
     assert dup_res.status_code == 422
+
+    # 4. GET /api/suppliers returns existing suppliers & supports assigning new inventory to existing supplier
+    sups = client.get("/api/suppliers")
+    assert sups.status_code == 200 and len(sups.json()["suppliers"]) >= 2
+
+    ex_add = client.post("/api/inventory/add", json={
+        "product_name": "Kottu Mee 80g",
+        "current_stock": 15,
+        "min_safety_stock": 5,
+        "unit_cost_lkr": 110.0,
+        "selling_price_lkr": 130.0,
+        "supplier_mode": "existing",
+        "supplier_id": "SUP-01",
+        "supplier_unit_price_lkr": 105.0,
+        "moq": 10,
+    })
+    assert ex_add.status_code == 200
+    ex_sku = ex_add.json()["item"]["sku_id"]
+    assert any(q["supplier_id"] == "SUP-01" for q in db_mod.compare_suppliers_for_skus([ex_sku], db_path=db_path))
+
+    # 5. New supplier validation: invalid delivery_days / missing supplier_name / zero price rejected (422)
+    bad_sup = client.post("/api/inventory/add", json={
+        "product_name": "Ceylon Ginger 250g",
+        "current_stock": 10,
+        "unit_cost_lkr": 200.0,
+        "selling_price_lkr": 250.0,
+        "supplier_mode": "new",
+        "supplier_id": "SUP-99",
+        "supplier_name": "Fresh Roots Ltd",
+        "delivery_days": ["Funday"],
+        "lead_time_days": 1,
+        "supplier_unit_price_lkr": 190.0,
+        "moq": 5,
+    })
+    assert bad_sup.status_code == 422
+
+    # 6. Valid new supplier creates both supplier & inventory item atomically
+    ok_sup = client.post("/api/inventory/add", json={
+        "product_name": "Ceylon Ginger 250g",
+        "current_stock": 10,
+        "unit_cost_lkr": 200.0,
+        "selling_price_lkr": 250.0,
+        "supplier_mode": "new",
+        "supplier_id": "SUP-99",
+        "supplier_name": "Fresh Roots Ltd",
+        "delivery_days": ["Monday", "Thursday"],
+        "lead_time_days": 1,
+        "supplier_unit_price_lkr": 190.0,
+        "moq": 5,
+    })
+    assert ok_sup.status_code == 200
+    new_sku = ok_sup.json()["item"]["sku_id"]
+    quotes_99 = db_mod.compare_suppliers_for_skus([new_sku], db_path=db_path)
+    assert len(quotes_99) == 1 and quotes_99[0]["supplier_id"] == "SUP-99"

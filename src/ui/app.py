@@ -652,6 +652,39 @@ else:
                 new_safe = n2.number_input("Safety Stock", min_value=0, value=int(item_draft.get("min_safety_stock") or 10), step=1, key="st_add_inv_safe")
                 new_cost = n3.number_input("Unit Cost (LKR)", min_value=0.0, value=float(item_draft.get("unit_cost_lkr") or 0.0), step=10.0, key="st_add_inv_cost")
                 new_price = n4.number_input("Selling Price (LKR)", min_value=0.0, value=float(item_draft.get("selling_price_lkr") or 0.0), step=10.0, key="st_add_inv_price")
+                sup_mode = st.selectbox("Supplier Assignment", ["No Supplier Yet", "Existing Supplier", "New Supplier"], key="st_add_sup_mode")
+                sup_assignment = None
+                if sup_mode == "Existing Supplier":
+                    from src.backend.db import list_suppliers
+                    sups = list_suppliers()
+                    sup_opts = {f"{s['supplier_id']} — {s['supplier_name']}": s["supplier_id"] for s in sups}
+                    if sup_opts:
+                        sc1, sc2, sc3 = st.columns(3)
+                        chosen_lbl = sc1.selectbox("Existing Supplier", list(sup_opts.keys()), key="st_add_ex_sup")
+                        ex_price = sc2.number_input("Wholesale Price (LKR)", min_value=0.0, value=float(new_cost or 0.0), step=10.0, key="st_add_ex_price")
+                        ex_moq = sc3.number_input("MOQ", min_value=1, value=1, step=1, key="st_add_ex_moq")
+                        sup_assignment = {"mode": "existing", "supplier_id": sup_opts[chosen_lbl], "unit_price_lkr": float(ex_price), "moq": int(ex_moq), "in_stock": True}
+                    else:
+                        st.warning("No existing suppliers found. Switch to 'New Supplier' or 'No Supplier Yet'.")
+                elif sup_mode == "New Supplier":
+                    ns1, ns2, ns3 = st.columns(3)
+                    ns_id = ns1.text_input("New Supplier ID *", placeholder="e.g. SUP-03", key="st_add_ns_id")
+                    ns_name = ns2.text_input("Supplier Name *", placeholder="e.g. Lanka Foods", key="st_add_ns_name")
+                    ns_days = ns3.text_input("Delivery Days *", placeholder="Monday, Thursday", key="st_add_ns_days")
+                    ns4, ns5, ns6 = st.columns(3)
+                    ns_lead = ns4.number_input("Lead Time (Days) *", min_value=0, value=2, step=1, key="st_add_ns_lead")
+                    ns_price = ns5.number_input("Wholesale Price (LKR) *", min_value=0.0, value=float(new_cost or 0.0), step=10.0, key="st_add_ns_price")
+                    ns_moq = ns6.number_input("MOQ *", min_value=1, value=1, step=1, key="st_add_ns_moq")
+                    sup_assignment = {
+                        "mode": "new",
+                        "supplier_id": ns_id,
+                        "supplier_name": ns_name,
+                        "delivery_days": ns_days,
+                        "lead_time_days": int(ns_lead),
+                        "unit_price_lkr": float(ns_price),
+                        "moq": int(ns_moq),
+                        "in_stock": True,
+                    }
                 if st.button("✅ Confirm & Add to Inventory", type="primary", key="st_confirm_add_inv"):
                     from src.domain.inventory_service import InventoryService
                     add_res = InventoryService().add_inventory_item(
@@ -663,6 +696,7 @@ else:
                         unit_cost_lkr=float(new_cost),
                         selling_price_lkr=float(new_price),
                         expiry_date=item_draft.get("expiry_date") or None,
+                        supplier_assignment=sup_assignment,
                         actor="streamlit_chat_hitl",
                     )
                     if add_res.status.value in ("FOUND", "ZERO_STOCK"):
