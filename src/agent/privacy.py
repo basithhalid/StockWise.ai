@@ -240,6 +240,8 @@ class PrivacyShield:
         masked_expiry = [
             {
                 "item": _item_token(e),
+                "current_stock": e.get("current_stock"),
+                "at_risk_units": e.get("at_risk_units"),
                 "days_to_expiry": e.get("days_to_expiry"),
                 "recommended_discount_pct": e.get("recommended_discount_pct"),
                 "alert_level": e.get("alert_level"),

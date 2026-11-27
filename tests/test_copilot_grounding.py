@@ -141,5 +141,6 @@ def test_copilot_prompt_forbids_mixing_overstock_units_into_expiry_advice():
     assert len(captured) == 1
     prompt = captured[0]
     assert "at_risk_units" in prompt
+    assert "'at_risk_units': 1" in prompt
     assert "never substitute Overstocked Items excess_units" in prompt
     assert "never invent a discount" in prompt

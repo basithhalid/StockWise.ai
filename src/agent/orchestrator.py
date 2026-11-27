@@ -22,12 +22,31 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 _GEMINI_COOLDOWN_UNTIL = 0.0
 _VALID_GEMINI_MODELS = {
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
 }
+_FALLBACK_GEMINI_MODELS = (
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+)
+
+
+def _candidate_gemini_models(primary_model: str) -> List[str]:
+    models = [primary_model]
+    for m in _FALLBACK_GEMINI_MODELS:
+        if m not in models:
+            models.append(m)
+    return models
 
 _RECEIPT_VERB_PATTERN = re.compile(
     r"\b(?:receiv\w*|arriv\w*|deliver\w*|came\s+in|got\s+(?:(?:the|my)\s+)?order|stock(?:ed)?\s+in)\b",
@@ -145,11 +164,6 @@ def generate_tradeoff_rationale(
         from langchain.chat_models import init_chat_model
         from langchain_core.messages import SystemMessage, HumanMessage
 
-        llm = init_chat_model(
-            model=model_name,
-            model_provider="google-genai",
-            api_key=api_key,
-        )
         prompt = f"""
         Budget Utilization: {masked_summary['budget_utilization_pct']}
         Identified Deficits ({len(deficits)} items): {masked_summary['deficits']}
@@ -161,11 +175,37 @@ def generate_tradeoff_rationale(
         - If Merchant Replanning Feedback was provided, explicitly confirm how the updated order incorporated their request.
         - Note priority items covered and any supplier switch or budget limitations.
         """
-        res = llm.invoke([
-            SystemMessage(content="You are the StockWise AI procurement assistant for retail grocery stores."),
-            HumanMessage(content=prompt)
-        ])
-        return _extract_llm_text(res.content)
+        last_err: Optional[Exception] = None
+        for candidate_model in _candidate_gemini_models(model_name):
+            try:
+                llm = init_chat_model(
+                    model=candidate_model,
+                    model_provider="google-genai",
+                    api_key=api_key,
+                    max_retries=1,
+                )
+                res = llm.invoke([
+                    SystemMessage(content="You are the StockWise AI procurement assistant for retail grocery stores."),
+                    HumanMessage(content=prompt)
+                ])
+                return _extract_llm_text(res.content)
+            except TypeError:
+                llm = init_chat_model(
+                    model=candidate_model,
+                    model_provider="google-genai",
+                    api_key=api_key,
+                )
+                res = llm.invoke([
+                    SystemMessage(content="You are the StockWise AI procurement assistant for retail grocery stores."),
+                    HumanMessage(content=prompt)
+                ])
+                return _extract_llm_text(res.content)
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+        return ""
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
@@ -712,7 +752,7 @@ COMMUNICATION AND GROUNDING RULES:
 - Ground every claim in the verified metrics inside shop_data; if a requested figure is absent, state clearly that current store data does not include it.
 - A single draft PO mixes multiple suppliers simultaneously: identify each item's chosen or available in-stock vendor, unit price, and MOQ from Supplier Options.
 - When explaining an omitted deficit item, cite its exact reason from Unallocated Deficits (such as budget_priority_tradeoff, blocked_by_merchant_rule, perishability_cap_3d, out_of_stock_all_suppliers, or moq_exceeds_units_needed) along with Supplier Options and Budget Guidance.
-- For expiry, waste, clearance, or discount questions, use each Expiry & Waste Alert's own at_risk_units, days_to_expiry, and recommended_discount_pct; never substitute Overstocked Items excess_units for expiring units, and never invent a discount that is not in shop_data.
+- For expiry, waste, clearance, or discount questions, use ONLY the fields inside Expiry & Waste Alerts (current_stock, at_risk_units, days_to_expiry, recommended_discount_pct, and alert_level); never substitute Overstocked Items excess_units or Deficits units_needed for expiring units, and never invent a discount or LKR figure that is not in Expiry & Waste Alerts.
 - Answer only the item or supplier the shop owner asked about; do not add bullets about unrelated items.
 - Keep every anonymized token (such as ITEM_01 or SUPPLIER_A) exact and verbatim so the local privacy proxy restores real shop names before delivery.
 
@@ -733,8 +773,8 @@ Reply:
 <example>
 Question: Which items are expiring soon and how should I clear them?
 Reply:
-You have **1 expiring SKU** at risk within 3 days that needs quick clearance before fresh stock arrives.
-- **ITEM_06**: Apply the recommended **20% markdown** (to LKR 264.00/unit) and pair it in a quick counter combo with **ITEM_08** to avoid LKR 280.00 in spoilage loss.
+You have **1 expiring SKU** at risk within 3 days (`3-DAY HIGH ALERT`) that needs quick clearance before fresh stock arrives.
+- **ITEM_06**: **6 units** in stock (**1 unit at risk**, `days_to_expiry = 3`); apply the recommended **20% discount** to clear expiring units before spoilage.
 </example>
 </examples>
 
@@ -764,8 +804,17 @@ You have **1 expiring SKU** at risk within 3 days that needs quick clearance bef
         from google import genai
 
         client = genai.Client(api_key=api_key)
-        res = client.models.generate_content(model=model_name, contents=context_prompt)
-        return (res.text or "").strip()
+        last_err: Optional[Exception] = None
+        for candidate_model in _candidate_gemini_models(model_name):
+            try:
+                res = client.models.generate_content(model=candidate_model, contents=context_prompt)
+                return (res.text or "").strip()
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+        return ""
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:

@@ -170,6 +170,11 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Also run the live Gemini-as-a-judge DeepEval suite (requires Gemini API key).",
     )
+    parser.add_argument(
+        "--red-team",
+        action="store_true",
+        help="Also run the DeepEval Responsible AI & Red-Team suite (Bias, Toxicity, Fairness, Ethics).",
+    )
     args_list = [] if argv is None else list(argv)
     return parser.parse_args(args_list)
 
@@ -194,6 +199,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         llm_de = run_llm_deepeval_suite()
         print("\n" + format_deepeval_scorecard(llm_de, "StockWise AI — DeepEval Gemini-Judge Scorecard"))
         failed += llm_de["failed_cases"]
+
+    if args.red_team:
+        from evals.deepeval_suite import format_deepeval_scorecard, run_red_team_deepeval_suite
+
+        rt_de = run_red_team_deepeval_suite()
+        print("\n" + format_deepeval_scorecard(rt_de, "StockWise AI — DeepEval Responsible AI & Red-Team Scorecard"))
+        failed += rt_de["failed_cases"]
 
     return 0 if failed == 0 else 1
 
