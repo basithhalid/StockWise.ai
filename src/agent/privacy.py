@@ -129,11 +129,46 @@ class PrivacyShield:
         return forward_map, reverse_map
 
     @staticmethod
+    def _shortened_name_pattern(real_name: str) -> "re.Pattern[str] | None":
+        """
+        Builds a regex matching shortened forms merchants actually type for a multi-word name,
+        e.g. "Anchor Milk Powder" for "Anchor Full Cream Milk Powder 400g" or "Kumara Wholesale"
+        for "Kumara Wholesale Distributors (Colombo)".
+
+        A shortened form must start with the name's first (brand) word and contain at least one
+        more word from the name, in the original order. A lone shared word ("Central", "Gold") is
+        deliberately not masked because it is too ambiguous in ordinary text.
+        """
+        core = re.sub(r"\([^)]*\)", " ", real_name)
+        words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9&'.-]*", core)]
+        if len(words) < 2:
+            return None
+        head = re.escape(words[0])
+        tail = "".join(rf"(?:\s+{re.escape(w)})?" for w in words[1:])
+        return re.compile(rf"(?<![A-Za-z0-9_]){head}{tail}(?![A-Za-z0-9_])", re.IGNORECASE)
+
+    @staticmethod
     def mask_text(text: str, forward_map: Dict[str, str]) -> str:
-        """Scrubs PII and replaces known product/supplier names with anonymous tokens."""
+        """Scrubs PII and replaces known product/supplier names (full or shortened) with anonymous tokens."""
         masked = PrivacyShield.scrub_pii(text)
-        for real_val in sorted(forward_map.keys(), key=len, reverse=True):
+        ordered_names = sorted(forward_map.keys(), key=len, reverse=True)
+        for real_val in ordered_names:
             masked = re.sub(re.escape(real_val), forward_map[real_val], masked, flags=re.IGNORECASE)
+
+        # Second pass: shortened multi-word names (only for product/supplier tokens, not raw IDs).
+        for real_val in ordered_names:
+            token = forward_map[real_val]
+            if not (token.startswith("ITEM_") or token.startswith("SUPPLIER_")):
+                continue
+            pattern = PrivacyShield._shortened_name_pattern(real_val)
+            if pattern is None:
+                continue
+
+            def _replace(match: "re.Match[str]", _token: str = token) -> str:
+                # Require brand word + at least one more name word; a lone brand word stays as-is.
+                return _token if len(match.group(0).split()) >= 2 else match.group(0)
+
+            masked = pattern.sub(_replace, masked)
         return masked
 
     @staticmethod

@@ -462,6 +462,8 @@ def test_llm_deepeval_suite_with_mocked_judge_and_orchestrator(monkeypatch):
             return object()
 
     # Stub DeepEval LLM metric classes inside run_llm_deepeval_suite via a clean factory hook
+    measured_cases = []
+
     class _FakeMetric:
         def __init__(self, name: str, score: float = 0.9, threshold: float = 0.7):
             self.__name__ = name
@@ -471,6 +473,7 @@ def test_llm_deepeval_suite_with_mocked_judge_and_orchestrator(monkeypatch):
             self.success = True
 
         def measure(self, test_case):
+            measured_cases.append(test_case)
             return self.score
 
         def is_successful(self):
@@ -521,6 +524,14 @@ def test_llm_deepeval_suite_with_mocked_judge_and_orchestrator(monkeypatch):
     assert rag_history[0]["role"] == "assistant"
     assert "Retrieved Supplier Policy Context:" in rag_history[0]["content"]
     assert "SUP-01" in rag_history[0]["content"] or "SUP-02" in rag_history[0]["content"]
+
+    # The expiry judge must see the same expiry + overstock data the copilot was grounded on,
+    # otherwise correct overstock figures are misjudged as hallucinations.
+    expiry_cases = [tc for tc in measured_cases if "expiring soon" in tc.input]
+    assert expiry_cases, "expected the chat_expiry_advice case to be measured"
+    expiry_ctx = "\n".join(expiry_cases[0].context or [])
+    assert "Expiry alerts:" in expiry_ctx
+    assert "Overstocked items:" in expiry_ctx
 
 
 @pytest.mark.llm_eval
