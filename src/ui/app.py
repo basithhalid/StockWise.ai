@@ -13,13 +13,15 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import time
 import streamlit as st
 import pandas as pd
 import json
 
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval
 from src.agent.guardrails import sanitize_csv_dataframe
-from src.agent.orchestrator import chat_with_stockwise_agent
+from src.agent.orchestrator import chat_with_stockwise_agent, check_model_health
+from src.agent.telemetry import execution_scope, new_execution_id
 from src.backend.db import (
     INVENTORY_EXPORT_COLUMNS,
     SALES_EXPORT_COLUMNS,
@@ -78,6 +80,20 @@ if "cached_sales_records" not in st.session_state:
     st.session_state.cached_sales_records = None
 if "active_run_config" not in st.session_state:
     st.session_state.active_run_config = None
+if "exec_events" not in st.session_state:
+    st.session_state.exec_events = []
+if "exec_summary" not in st.session_state:
+    st.session_state.exec_summary = None
+if "exec_duration_ms" not in st.session_state:
+    st.session_state.exec_duration_ms = 0.0
+if "exec_error" not in st.session_state:
+    st.session_state.exec_error = None
+if "session_token_usage" not in st.session_state:
+    st.session_state.session_token_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "requests_with_usage": 0}
+if "model_health" not in st.session_state:
+    st.session_state.model_health = None
+if "pending_write_action" not in st.session_state:
+    st.session_state.pending_write_action = None
 if "chat_messages" not in st.session_state:
     st.session_state.chat_messages = [
         {
@@ -229,18 +245,34 @@ with st.sidebar:
                     "strict_offline_mode": bool(strict_offline_mode),
                 }
 
-                state_output = run_restock_pipeline(
-                    budget_lkr=budget_lkr,
-                    inventory_records=inv_records,
-                    sales_records=sales_records,
-                    thread_id="streamlit_user_session",
-                    planning_horizon_days=horizon_days,
-                    strict_offline_mode=strict_offline_mode,
-                )
+                captured_events = []
+                summary_box = {"payload": None}
+                st.session_state.exec_error = None
+                t0 = time.perf_counter()
+
+                def _sink(evt: dict):
+                    if evt.get("event_type") == "execution_summary":
+                        summary_box["payload"] = evt
+                    elif evt.get("event_type") in ("tool_completed", "tool_failed", "tool_skipped"):
+                        captured_events.append(evt)
+
+                with execution_scope(new_execution_id("st_run"), _sink):
+                    state_output = run_restock_pipeline(
+                        budget_lkr=budget_lkr,
+                        inventory_records=inv_records,
+                        sales_records=sales_records,
+                        thread_id="streamlit_user_session",
+                        planning_horizon_days=horizon_days,
+                        strict_offline_mode=strict_offline_mode,
+                    )
+                st.session_state.exec_events = captured_events
+                st.session_state.exec_summary = summary_box["payload"]
+                st.session_state.exec_duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 st.session_state.pipeline_state = state_output
                 st.success("Your shopping plan is ready!")
 
             except Exception as e:
+                st.session_state.exec_error = str(e)
                 st.error(f"Could not create plan: {str(e)}")
 
 # ---------------------------------------------------------
@@ -290,6 +322,34 @@ else:
 
     # ---------------- TAB 1: NEXT ORDER ----------------
     with tab1:
+        exec_events = st.session_state.get("exec_events") or []
+        exec_summary = st.session_state.get("exec_summary")
+        exec_dur = st.session_state.get("exec_duration_ms", 0.0)
+        exec_err = st.session_state.get("exec_error")
+        if exec_events or exec_err:
+            step_label = f"{len(exec_events)}/9 steps" if exec_events else "Error"
+            status_label = "Failed" if exec_err else "Completed"
+            with st.expander(
+                f"🧠 AI Agent Execution Monitor — {status_label} ({step_label} | {exec_dur / 1000.0:.2f}s)",
+                expanded=bool(exec_err),
+            ):
+                if exec_err:
+                    st.error(exec_err)
+                for ev in exec_events:
+                    st_icon = "✅" if ev.get("status") == "completed" else "⏭️" if ev.get("status") == "skipped" else "❌"
+                    st.markdown(
+                        f"{st_icon} **{ev.get('title', ev.get('step_id'))}** "
+                        f"(`{ev.get('tool_name', '')}`) — {ev.get('duration_ms', 0.0):.1f} ms  \n"
+                        f"<small>{ev.get('detail') or ev.get('description', '')}</small>",
+                        unsafe_allow_html=True,
+                    )
+                if exec_summary:
+                    s1, s2, s3, s4 = st.columns(4)
+                    s1.metric("Products Analyzed", exec_summary.get("products_analyzed", 0))
+                    s2.metric("Recommended", exec_summary.get("products_recommended", 0))
+                    s3.metric("Budget Utilization", f"{exec_summary.get('budget_utilization_pct', 0.0)}%")
+                    s4.metric("Validation", exec_summary.get("validation_status", "UNKNOWN"))
+
         st.subheader("Recommended Shopping List")
         if rationale:
             st.info(f"✨ **AI Summary:** {rationale}")
@@ -474,6 +534,30 @@ else:
     # ---------------- TAB 2: AI CHATBOT ----------------
     with tab2:
         st.subheader("💬 Ask Your StockWise AI Assistant")
+        if st.session_state.model_health is None:
+            st.session_state.model_health = check_model_health(probe_live=False)
+        mh = st.session_state.model_health
+        tok = st.session_state.session_token_usage
+
+        mh_col1, mh_col2, mh_col3 = st.columns([2, 2, 1])
+        with mh_col1:
+            status_str = str(mh.get("status", "unknown")).capitalize()
+            st.caption(
+                f"**Model:** {mh.get('provider', 'Unknown')} / `{mh.get('model') or 'N/A'}` · "
+                f"**Status:** {status_str} ({mh.get('connection_status', '')})"
+            )
+        with mh_col2:
+            if tok["requests_with_usage"] > 0:
+                st.caption(
+                    f"**Session Tokens:** In {tok['input_tokens']:,} · Out {tok['output_tokens']:,} · Total {tok['total_tokens']:,}"
+                )
+            else:
+                st.caption("**Session Tokens:** Usage unavailable")
+        with mh_col3:
+            if st.button("🔄 Check Health", key="st_recheck_health", use_container_width=True):
+                st.session_state.model_health = check_model_health(force=True, probe_live=True)
+                st.rerun()
+
         last_privacy_mode = st.session_state.get("last_privacy_mode")
         if strict_offline_mode or last_privacy_mode == "STRICT_OFFLINE":
             st.info("🔒 **Strict Offline Mode:** All answers are generated locally on your device (0 bytes sent to cloud AI).")
@@ -515,6 +599,15 @@ else:
                 strict_offline_mode=strict_offline_mode,
             )
             st.session_state.last_privacy_mode = res.get("privacy_mode")
+            st.session_state.model_health = check_model_health(probe_live=False)
+            usage = res.get("model_usage") or {}
+            if usage.get("usage_available"):
+                st.session_state.session_token_usage["input_tokens"] += int(usage.get("input_tokens") or 0)
+                st.session_state.session_token_usage["output_tokens"] += int(usage.get("output_tokens") or 0)
+                st.session_state.session_token_usage["total_tokens"] += int(usage.get("total_tokens") or 0)
+                st.session_state.session_token_usage["requests_with_usage"] += 1
+            if res.get("pending_action"):
+                st.session_state.pending_write_action = res["pending_action"]
             if res.get("pending_receipt"):
                 st.session_state.pending_receipt = res["pending_receipt"]
             elif "pending_receipt" in res and res["pending_receipt"] is None:
@@ -527,6 +620,13 @@ else:
             st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
             with st.chat_message("assistant"):
                 st.markdown(reply_text)
+                if res.get("tools_executed"):
+                    with st.expander(f"🔧 Tools Executed ({len(res['tools_executed'])})"):
+                        for t in res["tools_executed"]:
+                            st.caption(
+                                f"• `{t.get('tool_name')}` [{t.get('status')}] "
+                                f"({t.get('duration_ms', 0.0):.1f} ms) — {t.get('detail', t.get('description', ''))}"
+                            )
                 if res.get("privacy_mode") == "LOCAL_FALLBACK":
                     st.caption("🛡️ Local Fallback (Privacy Shield)")
                 if res.get("masked_prompt_preview"):

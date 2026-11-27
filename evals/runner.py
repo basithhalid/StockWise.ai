@@ -175,6 +175,11 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Also run the DeepEval Responsible AI & Red-Team suite (Bias, Toxicity, Fairness, Ethics).",
     )
+    parser.add_argument(
+        "--architecture",
+        action="store_true",
+        help="Also run the 10-category Architecture & Reliability evaluation suite.",
+    )
     args_list = [] if argv is None else list(argv)
     return parser.parse_args(args_list)
 
@@ -206,6 +211,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rt_de = run_red_team_deepeval_suite()
         print("\n" + format_deepeval_scorecard(rt_de, "StockWise AI — DeepEval Responsible AI & Red-Team Scorecard"))
         failed += rt_de["failed_cases"]
+
+    if args.architecture:
+        from evals.architecture_suite import format_architecture_scorecard, run_architecture_eval_suite
+
+        arch = run_architecture_eval_suite()
+        print("\n" + format_architecture_scorecard(arch))
+        failed += arch["failed_categories"]
 
     return 0 if failed == 0 else 1
 
