@@ -571,12 +571,16 @@ function initExecutionMonitor() {
   renderExecutionMonitor();
 }
 
-function toggleExecutionPanel() {
-  execPanelCollapsed = !execPanelCollapsed;
+function setExecutionPanelCollapsed(collapsed) {
+  execPanelCollapsed = Boolean(collapsed);
   const bodyEl = document.getElementById("exec-timeline-body");
   const btn = document.getElementById("btn-toggle-exec-panel");
   if (bodyEl) bodyEl.classList.toggle("hidden", execPanelCollapsed);
   if (btn) btn.innerText = execPanelCollapsed ? "Expand" : "Collapse";
+}
+
+function toggleExecutionPanel() {
+  setExecutionPanelCollapsed(!execPanelCollapsed);
 }
 
 function toggleExecStepDetail(stepId) {
@@ -866,6 +870,7 @@ async function runAnalysis() {
 
     finishExecutionTimer("completed");
     renderExecutionMonitor();
+    setExecutionPanelCollapsed(true);
 
     if (uploadedCustomInventoryThisRun) {
       customInventoryNeedsSync = false;
