@@ -268,3 +268,44 @@ def test_copilot_clarifying_questions_in_suitable_areas(tmp_path: Path):
     direct = run_copilot_routing("How much SKU-001 stock is left?", db_path=db_path)
     assert direct["direct_reply"] is None
     assert direct["tool_results"][0]["status"] == "FOUND"
+
+
+def test_actionable_offline_replies_include_contextual_followup(tmp_path: Path, monkeypatch):
+    db_path = _seed_store(tmp_path)
+    monkeypatch.setenv("STOCKWISE_DB_PATH", db_path)
+
+    state = {
+        "budget_lkr": 30000.0,
+        "total_allocated_cost": 12000.0,
+        "expiry_alerts": [
+            {
+                "sku_id": "SKU-006",
+                "product_name": "Maliban Gold Marie 300g",
+                "agent_recommendation": "Apply 20% discount",
+                "promotional_bundle": "Bundle with tea",
+            }
+        ],
+        "profitability_report": [
+            {
+                "sku_id": "SKU-002",
+                "product_name": "White Sugar 1kg",
+                "is_low_profitability": True,
+                "agent_pricing_advice": "Increase price to LKR 305.00",
+            }
+        ],
+        "deficits": [],
+        "overstock_items": [],
+        "demand_trends": [],
+        "optimized_items": [],
+        "supplier_quotes": [],
+    }
+    exp_reply = chat_with_stockwise_agent("Which items are expiring soon?", state, strict_offline_mode=True)["reply"]
+    assert exp_reply.strip().endswith("?")
+
+    prof_reply = chat_with_stockwise_agent("Which products have low profit margins?", state, strict_offline_mode=True)["reply"]
+    assert prof_reply.strip().endswith("?")
+
+    # Non-actionable empty-alert reply should not force a follow-up question
+    clean_state = dict(state, expiry_alerts=[])
+    no_exp = chat_with_stockwise_agent("Which items are expiring soon?", clean_state, strict_offline_mode=True)["reply"]
+    assert not no_exp.strip().endswith("?")

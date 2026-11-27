@@ -404,6 +404,7 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
         lines = [f"I detected **{len(expiry)} expiring/expired SKUs** at risk:"]
         for e in expiry[:4]:
             lines.append(f"- **{e['product_name']} ({e['sku_id']})**: {e['agent_recommendation']} (*{e['promotional_bundle']}*)")
+        lines.append("\nWould you like me to help clear these with a customer WhatsApp promo or hold back fresh restocking?")
         return "\n".join(lines)
 
     if any(k in q for k in ["profit", "margin", "pric", "earn", "combo"]):
@@ -417,6 +418,7 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
                 lines.append(f"\n**Top Profit Contributors:** " + ", ".join(
                     [f"{tp['product_name']} ({tp['profit_margin_pct']}% margin, LKR {tp['weekly_profit_contribution_lkr']:,.2f}/wk)" for tp in top_p]
                 ))
+            lines.append("\nWould you like to review target 15% selling prices or check cheaper suppliers for these items?")
             return "\n".join(lines)
         return "All products currently meet the >=10% profit margin threshold."
 
@@ -469,7 +471,10 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
                     f"it was skipped under budget priority trade-offs within your LKR {budget:,.2f} limit "
                     f"(the draft PO freely mixes multiple suppliers rather than locking to one)."
                 )
-            return f"**{m_name} ({m_sku})** was not included in this draft PO because {reason_txt}{sup_note}"
+            return (
+                f"**{m_name} ({m_sku})** was not included in this draft PO because {reason_txt}{sup_note}\n\n"
+                f"Would you like to re-plan the order to prioritize this item or adjust your budget?"
+            )
 
         # Dynamically find any allocated item that failed over from an out-of-stock vendor
         for alloc in items:
@@ -484,7 +489,8 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
                     f"For **{a_sku} ({alloc.get('product_name', a_sku)})**, **{alt.get('supplier_name')} ({alt.get('supplier_id')})** "
                     f"(LKR {float(alt.get('unit_price_lkr', 0.0)):,.2f}) is currently **OUT OF STOCK** (`in_stock = false`). "
                     f"I automatically failed over to **{alloc.get('supplier_name')} ({alloc.get('supplier_id')})** at "
-                    f"LKR {float(alloc.get('unit_price_lkr', 0.0)):,.2f}/unit and ordered **{alloc.get('units_ordered')} units**."
+                    f"LKR {float(alloc.get('unit_price_lkr', 0.0)):,.2f}/unit and ordered **{alloc.get('units_ordered')} units**.\n\n"
+                    f"Would you like to save a standing supplier rule or check delivery lead times?"
                 )
 
         if items:
@@ -1078,7 +1084,7 @@ COMMUNICATION AND GROUNDING RULES:
 - When explaining an omitted deficit item, cite its exact reason from Unallocated Deficits (such as budget_priority_tradeoff, blocked_by_merchant_rule, perishability_cap_3d, out_of_stock_all_suppliers, or moq_exceeds_units_needed) along with Supplier Options and Budget Guidance.
 - For expiry, waste, clearance, or discount questions, use ONLY the fields inside Expiry & Waste Alerts (current_stock, at_risk_units, days_to_expiry, recommended_discount_pct, and alert_level); never substitute Overstocked Items excess_units or Deficits units_needed for expiring units, and never invent a discount or LKR figure that is not in Expiry & Waste Alerts.
 - Answer only the item or supplier the shop owner asked about; do not add bullets about unrelated items.
-- Answer direct factual questions immediately without unnecessary follow-up questions; only ask one short clarifying question when the shop owner's request is genuinely ambiguous or missing a required preference.
+- Answer direct factual stock lookups immediately without unnecessary follow-up questions. After answering an actionable topic (expiring stock, skipped PO items, out-of-stock suppliers, low-margin pricing, or SKU mismatches), end with one short, context-specific follow-up question tied to a real StockWise action (e.g., generating a clearance promo, re-planning the order, or checking another supplier).
 - Keep every anonymized token (such as ITEM_01 or SUPPLIER_A) exact and verbatim so the local privacy proxy restores real shop names before delivery.
 
 FORMAT AND LENGTH:
