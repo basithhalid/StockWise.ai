@@ -207,11 +207,15 @@ def retrieve_context_node(state: CopilotState) -> Dict[str, Any]:
             detail_fn=lambda: f"Status: {sup_res.status.value}",
             collector=tools_exec,
         ):
-            sup_res = engine.suppliers.resolve_supplier(query_phrase)
-            if sup_res.status == BusinessStatus.FOUND:
-                sup_res = engine.suppliers.get_supplier_products(sup_res.data["supplier_id"])
+            prod_res = engine.products.resolve_product(query_phrase)
+            if prod_res.status == BusinessStatus.FOUND:
+                sup_res = engine.suppliers.check_availability(prod_res.data["sku_id"])
             else:
-                sup_res = engine.suppliers.resolve_brand_suppliers(query_phrase)
+                sup_res = engine.suppliers.resolve_supplier(query_phrase)
+                if sup_res.status == BusinessStatus.FOUND:
+                    sup_res = engine.suppliers.get_supplier_products(sup_res.data["supplier_id"])
+                else:
+                    sup_res = engine.suppliers.resolve_brand_suppliers(query_phrase)
         results.append(sup_res.model_dump())
 
     elif state.intent == "sales_analysis":
