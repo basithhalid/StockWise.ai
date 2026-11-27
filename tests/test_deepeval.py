@@ -282,3 +282,98 @@ async def test_deterministic_base_metrics_edge_cases():
     assert rag_metric.is_successful() is True
 
 
+def test_offline_deepeval_suite_passes_without_cloud_calls():
+    from evals.deepeval_suite import format_deepeval_scorecard, run_offline_deepeval_suite
+
+    result = run_offline_deepeval_suite()
+    assert result["mode"] == "offline"
+    assert result["total_cases"] >= 10
+    assert result["failed_cases"] == 0, f"Offline DeepEval failures: {result}"
+    assert result["pass_rate"] == 100.0
+
+    rendered = format_deepeval_scorecard(result, "DeepEval Offline Scorecard")
+    assert "100.0%" in rendered
+    assert "RAGSupplierHitRate" in rendered
+
+
+def test_build_live_metrics_constructs_deepeval_metrics_without_network():
+    from evals.deepeval_judge import GeminiDeepEvalJudge
+    from evals.deepeval_suite import _build_live_metrics
+
+    judge = GeminiDeepEvalJudge(model_name="gemini-2.5-flash", api_key="fake-key")
+    grouped = _build_live_metrics(judge)
+    assert set(grouped.keys()) == {"rag", "rationale", "chat"}
+    assert len(grouped["rag"]) == 3
+    assert len(grouped["rationale"]) == 3
+    assert len(grouped["chat"]) == 3
+
+
+def test_llm_deepeval_suite_with_mocked_judge_and_orchestrator(monkeypatch):
+    from evals import deepeval_suite
+    from evals.deepeval_judge import GeminiDeepEvalJudge
+    from src.agent import orchestrator
+
+    class _MockJudge(GeminiDeepEvalJudge):
+        def __init__(self):
+            super().__init__(model_name="gemini-2.5-flash", api_key="fake-key")
+
+        def load_model(self):
+            return object()
+
+    # Stub DeepEval LLM metric classes inside run_llm_deepeval_suite via a clean factory hook
+    class _FakeMetric:
+        def __init__(self, name: str, score: float = 0.9, threshold: float = 0.7):
+            self.__name__ = name
+            self.threshold = threshold
+            self.score = score
+            self.reason = "Mocked judge pass"
+            self.success = True
+
+        def measure(self, test_case):
+            return self.score
+
+        def is_successful(self):
+            return self.score >= self.threshold
+
+    monkeypatch.setattr(
+        deepeval_suite,
+        "_build_live_metrics",
+        lambda judge: {
+            "rag": [_FakeMetric("ContextualPrecision"), _FakeMetric("ContextualRecall"), _FakeMetric("Faithfulness")],
+            "rationale": [_FakeMetric("AnswerRelevancy"), _FakeMetric("Hallucination", 0.9, 0.5), _FakeMetric("StockWiseTradeoffGrounding")],
+            "chat": [_FakeMetric("AnswerRelevancy"), _FakeMetric("Hallucination", 0.9, 0.5), _FakeMetric("RetailCopilotAccuracy")],
+        },
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "generate_tradeoff_rationale",
+        lambda **kwargs: "Restock Plan: Allocated LKR 14,500.00 of LKR 15,000.00 for urgent dairy and rice SKUs.",
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "chat_with_stockwise_agent",
+        lambda message, state, strict_offline_mode=False: {
+            "reply": "Kumara Wholesale (SUP-01) offers 7-day credit and 2% bulk discount >= LKR 25,000; SKU-001 failed over to SUP-02.",
+            "privacy_mode": "PRIVACY_SHIELD_ACTIVE",
+        },
+    )
+
+    result = deepeval_suite.run_llm_deepeval_suite(judge=_MockJudge())
+    assert result["mode"] == "llm_judge"
+    assert result["total_cases"] >= 4
+    assert result["failed_cases"] == 0
+    assert result["pass_rate"] == 100.0
+
+
+@pytest.mark.llm_eval
+def test_live_gemini_deepeval_suite():
+    if os.getenv("RUN_DEEPEVAL_LLM") != "1":
+        pytest.skip("Set RUN_DEEPEVAL_LLM=1 to run live Gemini-judge DeepEval tests")
+
+    from evals.deepeval_suite import run_llm_deepeval_suite
+
+    result = run_llm_deepeval_suite()
+    assert result["failed_cases"] == 0, f"Live Gemini DeepEval failures: {result}"
+
+
+
