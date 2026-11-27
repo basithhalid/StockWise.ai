@@ -1172,15 +1172,22 @@ function renderDashboard(state) {
   document.getElementById("budget-bar-label").innerText = `LKR ${fmtLKR(spent)} of LKR ${fmtLKR(budget)} (${pct}%)`;
   document.getElementById("budget-bar-fill").style.width = `${pct}%`;
 
+  const quotes = state.supplier_quotes || [];
   const poBody = document.getElementById("po-table-body");
   if (items.length === 0) {
     poBody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-slate-400">No items selected.</td></tr>`;
   } else {
     poBody.innerHTML = items
       .map((item) => {
-        const isSwitch = item.sku_id === "SKU-001" && item.supplier_id === "SUP-02";
-        const note = isSwitch
-          ? `<span class="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-amber-100 text-amber-800 font-semibold">Switched: Kumara out of stock</span>`
+        const oosCheaper = quotes.find(
+          (q) =>
+            String(q.sku_id) === String(item.sku_id) &&
+            String(q.supplier_id) !== String(item.supplier_id) &&
+            !q.in_stock &&
+            Number(q.unit_price_lkr || 0) <= Number(item.unit_price_lkr || 0)
+        );
+        const note = oosCheaper
+          ? `<span class="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-amber-100 text-amber-800 font-semibold">Switched: ${escapedUserText(oosCheaper.supplier_name || oosCheaper.supplier_id)} out of stock</span>`
           : "";
         const confPill = renderConfidenceBadge(item.confidence_level, item.confidence_score);
         return `

@@ -345,13 +345,36 @@ def seed_suppliers_from_json(json_path: str, db_path: Optional[str] = None):
 
 
 def ensure_suppliers_seeded(json_path: str, db_path: Optional[str] = None) -> None:
-    """Initializes schema and seeds supplier_items only if the catalog is currently empty."""
+    """Initializes schema and seeds supplier_items when empty or when json_path content hash changes."""
+    import hashlib
+
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
+    if not json_path or not os.path.exists(json_path):
+        return
+
+    with open(json_path, "rb") as f:
+        file_hash = hashlib.sha256(f.read()).hexdigest()
+
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
         count = conn.execute("SELECT COUNT(*) FROM supplier_items").fetchone()[0]
-    if count == 0 and os.path.exists(json_path):
+        row = conn.execute("SELECT value FROM app_metadata WHERE key = 'suppliers_seed_hash'").fetchone()
+        prev_hash = str(row[0]) if row else None
+
+    if count == 0 or (prev_hash is not None and prev_hash != file_hash):
+        if count > 0 and prev_hash != file_hash:
+            with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+                with conn:
+                    conn.execute("DELETE FROM supplier_items WHERE store_id = ?", (DEFAULT_STORE_ID,))
+                    conn.execute("DELETE FROM suppliers WHERE store_id = ?", (DEFAULT_STORE_ID,))
         seed_suppliers_from_json(json_path, resolved_path)
+        with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+            with conn:
+                _upsert_metadata_value(conn.cursor(), "suppliers_seed_hash", file_hash)
+    elif prev_hash is None:
+        with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+            with conn:
+                _upsert_metadata_value(conn.cursor(), "suppliers_seed_hash", file_hash)
 
 
 def compare_suppliers_for_skus(sku_ids: List[str], db_path: Optional[str] = None) -> List[Dict[str, Any]]:

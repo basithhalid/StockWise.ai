@@ -219,10 +219,15 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
         if pdf_terms:
             term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
         else:
-            term_snippets = [
-                "Supplier SUP-01 (Kumara Wholesale Distributors): Delivery Tuesday & Friday (2-day lead time); 7-day retail credit; 2% bulk discount on staple orders >= LKR 25,000.",
-                "Supplier SUP-02 (Pettah Central Commercial Traders): Express 1-day delivery (Mon/Wed/Sat); emergency stockout backup for Dairy/Milk Powder (SKU-001); COD or 5-day credit."
-            ]
+            seen_sup = {}
+            for q in quotes:
+                sid = str(q.get("supplier_id") or "")
+                if sid and sid not in seen_sup:
+                    seen_sup[sid] = (
+                        f"Supplier {sid} ({q.get('supplier_name', sid)}): "
+                        f"{q.get('lead_time_days', 2)}-day lead time."
+                    )
+            term_snippets = list(seen_sup.values())
 
     with track_tool_step(
         "moq_evaluation",

@@ -277,15 +277,9 @@ def generate_tradeoff_rationale(
             f"Allocated LKR {spent:,.2f} of LKR {budget_lkr:,.2f} (0% overrun) across: {item_summary}."
         )
     else:
-        sku1 = next((i for i in items if i.get("sku_id") == "SKU-001"), None)
-        switch_note = (
-            " and switched Anchor Milk Powder to Pettah Central because Kumara Wholesale is out of stock"
-            if sku1 and sku1.get("supplier_id") == "SUP-02"
-            else ""
-        )
         fallback_text = (
             f"Restock Plan: Allocated LKR {spent:,.2f} of available LKR {budget_lkr:,.2f} (0% overrun). "
-            f"Prioritized urgent essentials ({item_summary}){switch_note}."
+            f"Prioritized urgent essentials ({item_summary})."
         )
 
     if strict_offline_mode or not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
@@ -477,19 +471,32 @@ def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
                 )
             return f"**{m_name} ({m_sku})** was not included in this draft PO because {reason_txt}{sup_note}"
 
-        if sku1:
-            if sku1.get("supplier_id") == "SUP-02":
+        # Dynamically find any allocated item that failed over from an out-of-stock vendor
+        for alloc in items:
+            a_sku = str(alloc.get("sku_id") or "")
+            oos_alts = [
+                q for q in quotes
+                if str(q.get("sku_id") or "") == a_sku and not q.get("in_stock", True)
+            ]
+            if oos_alts:
+                alt = oos_alts[0]
                 return (
-                    f"For **SKU-001 ({sku1['product_name']})**, primary supplier **Kumara Wholesale Distributors (SUP-01)** "
-                    f"(LKR 1,040.00) is currently **OUT OF STOCK** (`in_stock = false`). I automatically failed over to "
-                    f"**{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit "
-                    f"(+LKR 20.00/unit, 1-day express lead time) and ordered **{sku1['units_ordered']} units**."
+                    f"For **{a_sku} ({alloc.get('product_name', a_sku)})**, **{alt.get('supplier_name')} ({alt.get('supplier_id')})** "
+                    f"(LKR {float(alt.get('unit_price_lkr', 0.0)):,.2f}) is currently **OUT OF STOCK** (`in_stock = false`). "
+                    f"I automatically failed over to **{alloc.get('supplier_name')} ({alloc.get('supplier_id')})** at "
+                    f"LKR {float(alloc.get('unit_price_lkr', 0.0)):,.2f}/unit and ordered **{alloc.get('units_ordered')} units**."
                 )
+
+        if items:
+            first_it = items[0]
             return (
-                f"For **SKU-001 ({sku1['product_name']})**, the plan allocates **{sku1['units_ordered']} units** "
-                f"from **{sku1['supplier_name']} ({sku1['supplier_id']})** at LKR {sku1['unit_price_lkr']:,.2f}/unit."
+                f"For **{first_it.get('sku_id')} ({first_it.get('product_name')})**, the plan allocates **{first_it.get('units_ordered')} units** "
+                f"from **{first_it.get('supplier_name')} ({first_it.get('supplier_id')})** at LKR {float(first_it.get('unit_price_lkr', 0.0)):,.2f}/unit."
             )
-        return "We source across Kumara Wholesale Distributors (SUP-01, 2-day lead time) and Pettah Central Commercial Traders (SUP-02, 1-day express lead time), automatically failing over per SKU when a primary vendor is out of stock."
+        sup_names = list(dict.fromkeys(f"{q.get('supplier_name')} ({q.get('supplier_id')})" for q in quotes if q.get("supplier_id")))
+        if sup_names:
+            return f"We source across {', '.join(sup_names)}, automatically failing over per SKU when a primary vendor is out of stock."
+        return "No supplier quotes are currently loaded for this store."
 
     if any(k in q for k in ["overstock", "slow", "excess", "tied"]):
         if not overstock:

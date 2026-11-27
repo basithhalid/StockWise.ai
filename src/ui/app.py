@@ -576,8 +576,8 @@ else:
             if st.button("⏳ Expiring items & discounts", use_container_width=True):
                 quick_prompt = "Which items are expiring soon and what discounts do you recommend?"
         with q2:
-            if st.button("🚚 Why switch milk supplier?", use_container_width=True):
-                quick_prompt = "Why did you switch suppliers for Anchor Milk Powder?"
+            if st.button("🚚 Supplier switches & stockouts", use_container_width=True):
+                quick_prompt = "Which items had supplier switches or out-of-stock suppliers, and why?"
         with q3:
             if st.button("💰 Low-profit products", use_container_width=True):
                 quick_prompt = "Which products have low profit margins and need repricing?"
