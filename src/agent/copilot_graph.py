@@ -109,8 +109,9 @@ def classify_intent_and_extract(message: str) -> tuple[str, Optional[str], Optio
 def _extract_entity_phrase(message: str) -> str:
     """Strips common question framing words so EntityResolutionService sees the core entity phrase."""
     cleaned = re.sub(
-        r"\b(?:what|which|who|how\s+many|do\s+we\s+have|do\s+we\s+sell|in\s+stock|stock\s+of|check\s+stock\s+for|"
+        r"\b(?:what|which|who|how\s+many|do\s+we\s+have|do\s+we\s+sell|in\s+stock|out\s+of\s+stock|stock\s+of|check\s+stock\s+for|"
         r"search|find|lookup|catalog|list|products?|items?|stock|update|set|adjust|register|create|new|add|"
+        r"suppliers?|vendors?|carry|ones?|out|and|or|should|could|would|i|we|you|use|pick|choose|recommend|best|compare|prices?|"
         r"is|are|there|any|for|of|the|a|an|about|tell\s+me|show\s+me|units?|left|remaining|"
         r"supplies|supplier\s+for|suppliers\s+for|price\s+of|available|availability)\b",
         " ",
