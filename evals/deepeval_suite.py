@@ -472,9 +472,16 @@ def run_llm_deepeval_suite(judge: Optional[GeminiDeepEvalJudge] = None) -> Dict[
         retrieval_ctx = [f"Supplier {h['supplier_id']}: {h['content']}" for h in hits]
         state_with_terms = dict(state)
         state_with_terms["supplier_pdf_terms"] = retrieval_ctx
+        rag_history = [
+            {
+                "role": "assistant",
+                "content": "Retrieved Supplier Policy Context:\n" + "\n".join(retrieval_ctx),
+            }
+        ]
         rag_answer = orchestrator.chat_with_stockwise_agent(
             message=rag_query,
             state=state_with_terms,
+            history=rag_history,
             strict_offline_mode=False,
         ).get("reply", "")
         rag_tc = LLMTestCase(

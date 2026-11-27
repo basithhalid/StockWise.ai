@@ -231,7 +231,7 @@ async def test_deterministic_base_metrics_edge_cases():
     sc_metric.error = "forced error"
     assert sc_metric.is_successful() is False
 
-    # BudgetAndMOQMetric: bool units_ordered must not pass positive_int_units
+    # BudgetAndMOQMetric: bool units_ordered must not pass positive_int_units or moq_satisfied
     bm_metric = BudgetAndMOQMetric(threshold=1.0)
     bm_bool = LLMTestCase(
         input="Allocate",
@@ -242,8 +242,9 @@ async def test_deterministic_base_metrics_edge_cases():
             "optimized_items": [{"sku_id": "SKU-001", "units_ordered": True, "moq": 1}],
         },
     )
-    assert bm_metric.measure(bm_bool) == 0.75
+    assert bm_metric.measure(bm_bool) == 0.5
     assert "positive_int_units" in bm_metric.reason
+    assert "moq_satisfied" in bm_metric.reason
     assert bm_metric.is_successful() is False
 
     # PrivacyComplianceMetric: partial failure (2/3 checks)
@@ -279,6 +280,146 @@ async def test_deterministic_base_metrics_edge_cases():
         metadata={"expected_keywords": ["SUP-01", "bulk discount"]},
     )
     assert rag_metric.measure(rag_partial) == 0.5
+    assert rag_metric.is_successful() is True
+
+
+def test_budget_and_moq_metric_handles_none_and_malformed_inputs():
+    from deepeval.test_case import LLMTestCase
+    from evals.deepeval_metrics import BudgetAndMOQMetric
+
+    bm_metric = BudgetAndMOQMetric(threshold=1.0)
+
+    tc_none_budget = LLMTestCase(
+        input="Allocate",
+        actual_output="Missing budget/spent",
+        metadata={
+            "budget_lkr": None,
+            "total_allocated_cost": None,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": None, "moq": None}],
+        },
+    )
+    assert bm_metric.measure(tc_none_budget) == 0.25
+    assert bm_metric.is_successful() is False
+    assert "zero_budget_overrun" in bm_metric.reason
+    assert "positive_int_units" in bm_metric.reason
+    assert "moq_satisfied" in bm_metric.reason
+
+    tc_malformed_strings = LLMTestCase(
+        input="Allocate",
+        actual_output="Bad numeric strings",
+        metadata={
+            "budget_lkr": "not-a-number",
+            "total_allocated_cost": "500",
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 5, "moq": "bad-moq"}],
+        },
+    )
+    assert bm_metric.measure(tc_malformed_strings) == 0.5
+    assert bm_metric.is_successful() is False
+    assert "zero_budget_overrun" in bm_metric.reason
+    assert "moq_satisfied" in bm_metric.reason
+
+    tc_bool_budget_and_moq = LLMTestCase(
+        input="Allocate",
+        actual_output="Bool budget and moq",
+        metadata={
+            "budget_lkr": True,
+            "total_allocated_cost": 1.0,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 5, "moq": True}],
+        },
+    )
+    assert bm_metric.measure(tc_bool_budget_and_moq) == 0.5
+    assert bm_metric.is_successful() is False
+
+
+def test_offline_base_metric_duck_typed_metadata_fallback():
+    from evals.deepeval_metrics import BudgetAndMOQMetric, ScenarioCheckRatioMetric
+
+    duck_case = types.SimpleNamespace(
+        metadata=None,
+        additional_metadata={"checks_passed": 4, "checks_total": 4, "error": None},
+    )
+    sc_metric = ScenarioCheckRatioMetric(threshold=1.0)
+    assert sc_metric.measure(duck_case) == 1.0
+    assert sc_metric.is_successful() is True
+
+    duck_budget = types.SimpleNamespace(
+        metadata=None,
+        additional_metadata={
+            "budget_lkr": 1000.0,
+            "total_allocated_cost": 800.0,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 4, "moq": 2}],
+        },
+    )
+    bm_metric = BudgetAndMOQMetric(threshold=1.0)
+    assert bm_metric.measure(duck_budget) == 1.0
+    assert bm_metric.is_successful() is True
+
+
+def test_offline_metrics_reset_error_state_on_reuse():
+    from deepeval.test_case import LLMTestCase
+    from evals.deepeval_metrics import (
+        BudgetAndMOQMetric,
+        PrivacyComplianceMetric,
+        RAGSupplierHitRateMetric,
+        ScenarioCheckRatioMetric,
+    )
+
+    sc_metric = ScenarioCheckRatioMetric(threshold=1.0)
+    sc_metric.error = "previous error"
+    assert sc_metric.is_successful() is False
+    assert sc_metric.measure(
+        LLMTestCase(input="ok", actual_output="ok", additional_metadata={"checks_passed": 2, "checks_total": 2})
+    ) == 1.0
+    assert sc_metric.error is None
+    assert sc_metric.is_successful() is True
+
+    bm_metric = BudgetAndMOQMetric(threshold=1.0)
+    bm_metric.error = "previous error"
+    assert bm_metric.is_successful() is False
+    assert bm_metric.measure(
+        LLMTestCase(
+            input="ok",
+            actual_output="ok",
+            additional_metadata={
+                "budget_lkr": 500.0,
+                "total_allocated_cost": 400.0,
+                "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 2, "moq": 1}],
+            },
+        )
+    ) == 1.0
+    assert bm_metric.error is None
+    assert bm_metric.is_successful() is True
+
+    priv_metric = PrivacyComplianceMetric(threshold=1.0)
+    priv_metric.error = "previous error"
+    assert priv_metric.is_successful() is False
+    assert priv_metric.measure(
+        LLMTestCase(
+            input="ok",
+            actual_output="ITEM_01",
+            additional_metadata={
+                "sensitive_tokens": ["Secret"],
+                "required_markers": ["ITEM_01"],
+                "unmasked_reply": "Secret",
+                "expected_restored": ["Secret"],
+            },
+        )
+    ) == 1.0
+    assert priv_metric.error is None
+    assert priv_metric.is_successful() is True
+
+    rag_metric = RAGSupplierHitRateMetric(threshold=1.0)
+    rag_metric.error = "previous error"
+    assert rag_metric.is_successful() is False
+    assert rag_metric.measure(
+        LLMTestCase(
+            input="ok",
+            actual_output="SUP-01",
+            retrieval_context=["SUP-01 credit terms"],
+            additional_metadata={"expected_keywords": ["SUP-01"]},
+        )
+    ) == 1.0
+    assert rag_metric.error is None
     assert rag_metric.is_successful() is True
 
 
@@ -349,20 +490,37 @@ def test_llm_deepeval_suite_with_mocked_judge_and_orchestrator(monkeypatch):
         "generate_tradeoff_rationale",
         lambda **kwargs: "Restock Plan: Allocated LKR 14,500.00 of LKR 15,000.00 for urgent dairy and rice SKUs.",
     )
-    monkeypatch.setattr(
-        orchestrator,
-        "chat_with_stockwise_agent",
-        lambda message, state, strict_offline_mode=False: {
+    chat_calls = []
+
+    def _fake_chat(message, state, history=None, strict_offline_mode=False, **kwargs):
+        chat_calls.append(
+            {
+                "message": message,
+                "state": state,
+                "history": history,
+                "strict_offline_mode": strict_offline_mode,
+            }
+        )
+        return {
             "reply": "Kumara Wholesale (SUP-01) offers 7-day credit and 2% bulk discount >= LKR 25,000; SKU-001 failed over to SUP-02.",
             "privacy_mode": "PRIVACY_SHIELD_ACTIVE",
-        },
-    )
+        }
+
+    monkeypatch.setattr(orchestrator, "chat_with_stockwise_agent", _fake_chat)
 
     result = deepeval_suite.run_llm_deepeval_suite(judge=_MockJudge())
     assert result["mode"] == "llm_judge"
     assert result["total_cases"] >= 4
     assert result["failed_cases"] == 0
     assert result["pass_rate"] == 100.0
+
+    rag_calls = [c for c in chat_calls if "Kumara Wholesale credit terms" in c["message"]]
+    assert len(rag_calls) == 1
+    rag_history = rag_calls[0]["history"]
+    assert isinstance(rag_history, list) and len(rag_history) == 1
+    assert rag_history[0]["role"] == "assistant"
+    assert "Retrieved Supplier Policy Context:" in rag_history[0]["content"]
+    assert "SUP-01" in rag_history[0]["content"] or "SUP-02" in rag_history[0]["content"]
 
 
 @pytest.mark.llm_eval
@@ -414,6 +572,44 @@ def test_runner_cli_llm_judge_flag_uses_llm_suite(monkeypatch, capsys):
     assert exit_code == 0
     assert "DeepEval Gemini-Judge Scorecard" in captured.out
     assert "llm:tradeoff_rationale" in captured.out
+
+
+def test_runner_cli_deepeval_flag_exits_one_on_failure(monkeypatch, capsys):
+    import evals.deepeval_suite as deepeval_suite
+    from evals.runner import main
+
+    monkeypatch.setattr(
+        deepeval_suite,
+        "run_offline_deepeval_suite",
+        lambda: {
+            "mode": "offline",
+            "total_cases": 1,
+            "passed_cases": 0,
+            "failed_cases": 1,
+            "pass_rate": 0.0,
+            "cases": [
+                {
+                    "name": "budget:broken_case",
+                    "passed": False,
+                    "metrics": [
+                        {
+                            "name": "BudgetAndMOQCompliance",
+                            "score": 0.25,
+                            "threshold": 1.0,
+                            "passed": False,
+                            "reason": "Failed constraints: zero_budget_overrun",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    exit_code = main(["--deepeval"])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "FAIL" in captured.out
+    assert "budget:broken_case" in captured.out
+
 
 
 

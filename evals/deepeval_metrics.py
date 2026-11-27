@@ -5,7 +5,8 @@ Deterministic offline DeepEval BaseMetric subclasses (zero LLM or network calls)
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import math
+from typing import Any, Dict, List, Optional
 
 from evals.deepeval_judge import configure_deepeval_env
 
@@ -15,12 +16,41 @@ from deepeval.metrics import BaseMetric  # noqa: E402
 from deepeval.test_case import LLMTestCase  # noqa: E402
 
 
+def _safe_float(value: Any) -> Optional[float]:
+    """Parse a finite float from value, rejecting booleans and malformed inputs."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    """Parse an integer from value, rejecting booleans and malformed inputs."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 class _OfflineBaseMetric(BaseMetric):
     """Shared deterministic offline BaseMetric scaffold."""
 
     def __init__(self, threshold: float = 1.0) -> None:
         self.threshold = threshold
         self.async_mode = False
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        """Reset per-evaluation fields so metric instances can be reused safely."""
         self.score = 0.0
         self.reason = ""
         self.success = False
@@ -36,9 +66,10 @@ class _OfflineBaseMetric(BaseMetric):
 
     @staticmethod
     def _get_metadata(test_case: LLMTestCase) -> Dict[str, Any]:
-        if hasattr(test_case, "metadata"):
-            return dict(test_case.metadata or {})
-        return dict(getattr(test_case, "additional_metadata", None) or {})
+        raw = getattr(test_case, "metadata", None)
+        if raw is None:
+            raw = getattr(test_case, "additional_metadata", None)
+        return dict(raw or {})
 
 
 class ScenarioCheckRatioMetric(_OfflineBaseMetric):
@@ -49,9 +80,12 @@ class ScenarioCheckRatioMetric(_OfflineBaseMetric):
         return "ScenarioCheckRatio"
 
     def measure(self, test_case: LLMTestCase, *args: Any, **kwargs: Any) -> float:
+        self._reset_state()
         meta = self._get_metadata(test_case)
-        passed = int(meta.get("checks_passed", 0))
-        total = int(meta.get("checks_total", 0))
+        parsed_passed = _safe_int(meta.get("checks_passed"))
+        parsed_total = _safe_int(meta.get("checks_total"))
+        passed = parsed_passed if parsed_passed is not None else 0
+        total = parsed_total if parsed_total is not None else 0
         err = meta.get("error")
 
         if err:
@@ -76,22 +110,31 @@ class BudgetAndMOQMetric(_OfflineBaseMetric):
         return "BudgetAndMOQCompliance"
 
     def measure(self, test_case: LLMTestCase, *args: Any, **kwargs: Any) -> float:
+        self._reset_state()
         meta = self._get_metadata(test_case)
-        budget = float(meta.get("budget_lkr", 0.0))
-        spent = float(meta.get("total_allocated_cost", 0.0))
-        items: List[Dict[str, Any]] = list(meta.get("optimized_items") or [])
+        budget = _safe_float(meta.get("budget_lkr"))
+        spent = _safe_float(meta.get("total_allocated_cost"))
+        raw_items = meta.get("optimized_items")
+        items: List[Any] = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
+
+        def _has_positive_int_units(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            units = item.get("units_ordered")
+            return type(units) is int and units > 0
+
+        def _satisfies_moq(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            units = _safe_int(item.get("units_ordered"))
+            moq = _safe_int(item.get("moq", 1))
+            return units is not None and moq is not None and units >= moq
 
         checks = [
             ("non_empty_items", len(items) > 0),
-            ("zero_budget_overrun", 0.0 < spent <= budget),
-            (
-                "positive_int_units",
-                bool(items) and all(type(it.get("units_ordered")) is int and it["units_ordered"] > 0 for it in items),
-            ),
-            (
-                "moq_satisfied",
-                bool(items) and all(int(it.get("units_ordered", 0)) >= int(it.get("moq", 1)) for it in items),
-            ),
+            ("zero_budget_overrun", budget is not None and spent is not None and 0.0 < spent <= budget),
+            ("positive_int_units", bool(items) and all(_has_positive_int_units(it) for it in items)),
+            ("moq_satisfied", bool(items) and all(_satisfies_moq(it) for it in items)),
         ]
         passed_count = sum(1 for _, ok in checks if ok)
         failed_names = [name for name, ok in checks if not ok]
@@ -113,6 +156,7 @@ class PrivacyComplianceMetric(_OfflineBaseMetric):
         return "PrivacyShieldCompliance"
 
     def measure(self, test_case: LLMTestCase, *args: Any, **kwargs: Any) -> float:
+        self._reset_state()
         meta = self._get_metadata(test_case)
         masked_payload = test_case.actual_output or ""
         sensitive_tokens: List[str] = list(meta.get("sensitive_tokens") or [])
@@ -152,6 +196,7 @@ class RAGSupplierHitRateMetric(_OfflineBaseMetric):
         return "RAGSupplierHitRate"
 
     def measure(self, test_case: LLMTestCase, *args: Any, **kwargs: Any) -> float:
+        self._reset_state()
         meta = self._get_metadata(test_case)
         expected_keywords: List[str] = list(meta.get("expected_keywords") or [])
         contexts: List[str] = list(test_case.retrieval_context or [])
