@@ -860,34 +860,37 @@ def chat_with_stockwise_agent(
     state: Dict[str, Any],
     history: Optional[List[Dict[str, str]]] = None,
     strict_offline_mode: bool = False,
+    store_id: str = "default_store",
+    confirmed_write: bool = False,
 ) -> Dict[str, Any]:
     """
-    Conversational AI Copilot endpoint grounded on the store's live RestockState.
+    Conversational AI Copilot endpoint grounded on the store's live RestockState
+    and dynamic BusinessContextEngine retrieval via the LangGraph copilot_graph.
     Enforces prompt-injection guardrails first, then either executes strictly offline
     or queries Gemini through PrivacyShield tokenization and local re-hydration.
     """
     try:
-        from src.agent.guardrails import sanitize_merchant_input
         from src.agent.privacy import PrivacyShield
+        from src.agent.copilot_graph import run_copilot_routing
     except ImportError:
-        from agent.guardrails import sanitize_merchant_input
         from agent.privacy import PrivacyShield
+        from agent.copilot_graph import run_copilot_routing
 
-    tools_executed: List[Dict[str, Any]] = []
-
-    with track_tool_step(
-        "input_guardrail",
-        "sanitize_merchant_input",
-        "Security & Guardrail Check",
-        "Screening merchant input for prompt injection and unsafe instructions",
-        detail_fn=lambda: "Blocked by safety guardrail" if not is_safe else "Input passed safety guardrail",
-        collector=tools_executed,
-    ):
-        is_safe, cleaned_or_err = sanitize_merchant_input(message)
+    routing = run_copilot_routing(
+        message,
+        store_id=store_id,
+        store_state=state,
+        history=history,
+        strict_offline_mode=strict_offline_mode,
+        confirmed_write=confirmed_write,
+    )
+    tools_executed: List[Dict[str, Any]] = list(routing.get("tools_executed") or [])
+    is_safe = bool(routing.get("is_safe", True))
+    cleaned_or_err = routing.get("cleaned_message") or routing.get("guardrail_error") or ""
+    intent = routing.get("intent", "general_business")
+    tool_results: List[Dict[str, Any]] = list(routing.get("tool_results") or [])
 
     if not is_safe:
-        if tools_executed:
-            tools_executed[-1]["status"] = "blocked"
         local_usage = build_model_usage(provider="Local Guardrail", model=None)
         emit_execution_event("model_usage", extra=local_usage)
         return {
@@ -901,6 +904,27 @@ def chat_with_stockwise_agent(
             "is_live": False,
             "model_usage": local_usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
+        }
+
+    if routing.get("direct_reply"):
+        local_usage = build_model_usage(provider="Local Deterministic", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
+        return {
+            "reply": routing["direct_reply"],
+            "guardrail_triggered": False,
+            "mode": "LangGraph Copilot Gate",
+            "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_DETERMINISTIC",
+            "masked_prompt_preview": "[LOCAL LANGGRAPH ROUTING: 0 bytes sent to cloud LLM]",
+            "pending_action": routing.get("pending_action"),
+            "provider": "Local Deterministic",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
 
     with track_tool_step(
@@ -928,6 +952,8 @@ def chat_with_stockwise_agent(
             "is_live": False,
             "model_usage": local_usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
 
     with track_tool_step(
@@ -955,6 +981,8 @@ def chat_with_stockwise_agent(
             "is_live": False,
             "model_usage": local_usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
 
     dom_step_id, dom_tool_name, dom_title, dom_desc = _infer_chat_domain_step(cleaned_or_err)
@@ -990,6 +1018,8 @@ def chat_with_stockwise_agent(
             "is_live": False,
             "model_usage": local_usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
 
     with track_tool_step(
@@ -1012,6 +1042,9 @@ def chat_with_stockwise_agent(
     ):
         masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state)
         masked_message = _escape_prompt_data(PrivacyShield.mask_text(cleaned_or_err, fwd_map))
+        masked_tool_results = _escape_prompt_data(
+            PrivacyShield.mask_text(str(tool_results[:3]), fwd_map)
+        ) if tool_results else "[]"
         history_lines = []
         if history:
             for h in history[-6:]:
@@ -1072,6 +1105,7 @@ You have **1 expiring SKU** at risk within 3 days (`3-DAY HIGH ALERT`) that need
 - Expiry & Waste Alerts: {masked_summary['expiry_alerts']}
 - Demand Trends (7d/30d & WoW %): {masked_summary['demand_trends']}
 - Profitability & Low-Margin Report: {masked_summary['profitability']}
+- Dynamic Tool Lookup ({intent}): {masked_tool_results}
 </shop_data>
 
 <conversation_history>
@@ -1142,6 +1176,8 @@ You have **1 expiring SKU** at risk within 3 days (`3-DAY HIGH ALERT`) that need
             "is_live": True,
             "model_usage": usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 30.0
@@ -1168,6 +1204,8 @@ You have **1 expiring SKU** at risk within 3 days (`3-DAY HIGH ALERT`) that need
             "is_live": False,
             "model_usage": local_usage,
             "tools_executed": tools_executed,
+            "intent": intent,
+            "tool_results": tool_results,
         }
     finally:
         pool.shutdown(wait=False, cancel_futures=True)

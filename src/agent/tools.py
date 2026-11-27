@@ -75,3 +75,149 @@ ALL_AGENT_TOOLS = [
     solve_budget_allocation_tool,
     create_purchase_order_tool,
 ]
+
+
+# ---------------------------------------------------------------------------
+# Milestone 2: Typed Business-Context Read & Write Tools (store_id-isolated)
+# ---------------------------------------------------------------------------
+
+
+@tool
+def lookup_inventory_tool(query: str, store_id: str = "default_store") -> str:
+    """
+    Resolves a product by SKU, name, brand, size, or alias and returns its live inventory status,
+    supplier availability, and recent stock movements as a typed BusinessResult JSON.
+    """
+    from src.domain.context_engine import BusinessContextEngine
+
+    engine = BusinessContextEngine(store_id=store_id)
+    res = engine.get_product_context(query)
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def search_products_tool(query: str = "", category: str = "", store_id: str = "default_store") -> str:
+    """
+    Searches the store product catalog by keyword and/or category, returning typed BusinessResult JSON.
+    """
+    from src.domain.product_service import ProductService
+
+    svc = ProductService(store_id=store_id)
+    res = svc.search_products(query=query, category=category or None)
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def lookup_supplier_tool(query: str, product_query: str = "", store_id: str = "default_store") -> str:
+    """
+    Resolves supplier availability, brand-based supplier quotes, or supplier catalog items.
+    """
+    from src.domain.supplier_service import SupplierService
+
+    svc = SupplierService(store_id=store_id)
+    if product_query:
+        res = svc.check_availability(product_query, supplier_query=query or None)
+    elif query:
+        sup_res = svc.get_supplier_products(query)
+        res = sup_res if sup_res.status.value == "FOUND" else svc.resolve_brand_suppliers(query)
+    else:
+        res = svc.search_suppliers("")
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def get_analytics_tool(metric_type: str = "trends", horizon_days: int = 7, store_id: str = "default_store") -> str:
+    """
+    Retrieves store analytics: 'trends', 'profit', 'abc', 'expiry', or 'procurement'.
+    """
+    from src.domain.analytics_service import AnalyticsService
+
+    svc = AnalyticsService(store_id=store_id)
+    mt = (metric_type or "trends").strip().lower()
+    if mt == "profit":
+        res = svc.get_profit_analysis()
+    elif mt == "abc":
+        res = svc.get_abc_classification()
+    elif mt == "expiry":
+        res = svc.get_expiry_analysis()
+    elif mt == "procurement":
+        res = svc.get_procurement_performance()
+    else:
+        res = svc.get_sales_trends(horizon_days=horizon_days)
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def get_procurement_status_tool(po_id: str = "", store_id: str = "default_store") -> str:
+    """
+    Retrieves purchase order approval and receipt status from SQLite.
+    """
+    from src.domain.procurement_service import ProcurementService
+
+    svc = ProcurementService(store_id=store_id)
+    res = svc.track_approvals(po_id=po_id or None)
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def register_product_tool(
+    sku_id: str,
+    product_name: str,
+    category: str = "",
+    brand: str = "",
+    size_unit: str = "",
+    store_id: str = "default_store",
+) -> str:
+    """
+    Registers a new product in the store catalog with duplicate prevention and audit logging.
+    Write operation: must only execute after explicit human confirmation.
+    """
+    from src.domain.product_service import ProductService
+
+    svc = ProductService(store_id=store_id)
+    res = svc.register_product(
+        sku_id=sku_id,
+        product_name=product_name,
+        category=category or None,
+        brand=brand or None,
+        size_unit=size_unit or None,
+        actor="copilot_hitl",
+    )
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+@tool
+def update_stock_tool(
+    sku_id: str,
+    new_stock: int,
+    notes: str = "Copilot confirmed stock update",
+    store_id: str = "default_store",
+) -> str:
+    """
+    Atomically updates current stock for a SKU and records stock_movements + audit_logs.
+    Write operation: must only execute after explicit human confirmation.
+    """
+    from src.domain.inventory_service import InventoryService
+
+    svc = InventoryService(store_id=store_id)
+    res = svc.update_stock(
+        sku_id=sku_id,
+        new_stock=new_stock,
+        notes=notes,
+        actor="copilot_hitl",
+    )
+    return json.dumps(res.model_dump(), indent=2, default=str)
+
+
+COPILOT_READ_TOOLS = [
+    lookup_inventory_tool,
+    search_products_tool,
+    lookup_supplier_tool,
+    get_analytics_tool,
+    get_procurement_status_tool,
+]
+
+COPILOT_WRITE_TOOLS = [
+    register_product_tool,
+    update_stock_tool,
+]
