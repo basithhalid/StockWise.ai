@@ -835,6 +835,18 @@ async function runAnalysis() {
         formData.append("sales_csv", salesFile);
         uploadedCustomSalesThisRun = true;
       }
+      const supEl = document.getElementById("file-suppliers");
+      const supFile = supEl && supEl.files ? supEl.files[0] : null;
+      if (supFile) {
+        const supForm = new FormData();
+        supForm.append("suppliers_json", supFile);
+        const supRes = await fetch("/api/suppliers/upload", { method: "POST", body: supForm });
+        if (!supRes.ok) {
+          let errData = {};
+          try { errData = await supRes.json(); } catch (e) {}
+          throw new Error(errData.detail || "Invalid suppliers JSON file.");
+        }
+      }
     }
 
     const res = await fetch("/api/analyze/stream", {
@@ -1101,6 +1113,28 @@ function renderCalibrationNotesBox(calibrationNotes) {
     </div>`;
 }
 
+function renderReconciliationBanner(recon) {
+  const box = document.getElementById("reconciliation-banner");
+  if (!box) return;
+  const flags = (recon && Array.isArray(recon.flags)) ? recon.flags : [];
+  if (flags.length === 0) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const counts = recon.counts || {};
+  const summaryParts = [];
+  if (counts.NO_SUPPLIER_FOUND) summaryParts.push(`${counts.NO_SUPPLIER_FOUND} NO_SUPPLIER_FOUND`);
+  if (counts.NOT_IN_INVENTORY) summaryParts.push(`${counts.NOT_IN_INVENTORY} NOT_IN_INVENTORY`);
+  if (counts.POSSIBLE_SKU_MISMATCH) summaryParts.push(`${counts.POSSIBLE_SKU_MISMATCH} POSSIBLE_SKU_MISMATCH`);
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="text-xs font-bold text-amber-900">Inventory ↔ Supplier Reconciliation (${escapedUserText(summaryParts.join(", "))})</div>
+    <ul class="list-disc pl-4 space-y-0.5 text-xs text-amber-800">
+      ${flags.slice(0, 6).map((f) => `<li><strong>${escapedUserText(f.flag)}</strong>: ${escapedUserText(f.message)}</li>`).join("")}
+    </ul>`;
+}
+
 function renderDashboard(state) {
   const deficits = state.deficits || [];
   const overstock = state.overstock_items || [];
@@ -1119,6 +1153,7 @@ function renderDashboard(state) {
   updateOrderStatusHeader(isApproved);
   renderAppliedRulesBox(appliedRules);
   renderCalibrationNotesBox(calibrationNotes);
+  renderReconciliationBanner(state.reconciliation);
   renderAuditBanner(auditReport);
 
   // 1. Update 4 Summary Cards

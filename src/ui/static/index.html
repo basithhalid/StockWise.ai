@@ -170,6 +170,10 @@
               <label class="block text-xs text-slate-600 mb-1">Upload Past Sales (CSV)</label>
               <input id="file-sales" type="file" accept=".csv" class="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
             </div>
+            <div>
+              <label class="block text-xs text-slate-600 mb-1">Upload Suppliers (JSON, optional)</label>
+              <input id="file-suppliers" type="file" accept=".json" class="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
+            </div>
           </div>
 
           <label class="flex items-center gap-2.5 cursor-pointer bg-emerald-50/70 p-3 rounded-xl border border-emerald-200">
@@ -345,6 +349,9 @@
 
         <!-- Demand Calibration Summary -->
         <div id="calibration-notes-box" class="hidden bg-sky-50 border border-sky-200 rounded-2xl p-4 space-y-1.5"></div>
+
+        <!-- Inventory / Supplier Reconciliation Flags -->
+        <div id="reconciliation-banner" class="hidden bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-1.5"></div>
 
         <!-- Recommended Shopping List Table -->
         <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">

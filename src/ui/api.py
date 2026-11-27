@@ -36,6 +36,7 @@ from src.agent.telemetry import execution_scope, new_execution_id, utc_now_iso
 from src.backend.db import (
     init_db,
     ensure_suppliers_seeded,
+    seed_suppliers_from_data,
     INVENTORY_EXPORT_COLUMNS,
     SALES_EXPORT_COLUMNS,
     serialize_csv_records,
@@ -386,6 +387,11 @@ async def analyze_restock(
             planning_horizon_days=planning_horizon_days,
             strict_offline_mode=strict_offline_mode,
         )
+        from src.domain.context_engine import BusinessContextEngine
+
+        state_output["reconciliation"] = BusinessContextEngine().reconcile_inventory_and_suppliers(
+            inventory_records=state_output.get("inventory_records")
+        )
         _LAST_ANALYZED_STATE[thread_id] = state_output
         _LAST_ANALYZED_STATE["latest"] = state_output
 
@@ -451,6 +457,11 @@ async def analyze_restock_stream(
                     planning_horizon_days=planning_horizon_days,
                     strict_offline_mode=strict_offline_mode,
                 )
+            from src.domain.context_engine import BusinessContextEngine
+
+            state_output["reconciliation"] = BusinessContextEngine().reconcile_inventory_and_suppliers(
+                inventory_records=state_output.get("inventory_records")
+            )
             _LAST_ANALYZED_STATE[thread_id] = state_output
             _LAST_ANALYZED_STATE["latest"] = state_output
             expiry_promo = generate_expiry_promo_whatsapp(state_output.get("expiry_alerts", []))
@@ -775,6 +786,30 @@ def add_inventory_item_endpoint(req: AddInventoryItemRequest):
         "item": res.data,
         "message": res.message,
         "inventory_records": live_inventory,
+    }
+
+
+@app.post("/api/suppliers/upload")
+async def upload_suppliers_json(suppliers_json: UploadFile = File(...)):
+    """Replaces SQLite supplier catalog from an uploaded custom suppliers.json file."""
+    try:
+        raw_bytes = await suppliers_json.read()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        items_count = seed_suppliers_from_data(parsed, replace=True)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid suppliers JSON: {exc}")
+
+    from src.domain.context_engine import BusinessContextEngine
+
+    latest_state = _LAST_ANALYZED_STATE.get("latest") or {}
+    reconciliation = BusinessContextEngine().reconcile_inventory_and_suppliers(
+        inventory_records=latest_state.get("inventory_records")
+    )
+    return {
+        "status": "updated",
+        "suppliers_count": len(parsed.get("suppliers") or []),
+        "items_count": items_count,
+        "reconciliation": reconciliation,
     }
 
 

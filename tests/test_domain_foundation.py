@@ -196,3 +196,47 @@ def test_supplier_availability_procurement_analytics_and_context_engine(tmp_path
     )
     logs = db_mod.list_audit_logs(db_path=db_path)
     assert any(l["action"] == "RECEIVE_PURCHASE_ORDER" for l in logs)
+
+
+def test_inventory_supplier_reconciliation_and_upload_endpoint(tmp_path: Path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from src.ui.api import app
+
+    db_path = str(tmp_path / "recon.db")
+    monkeypatch.setenv("STOCKWISE_DB_PATH", db_path)
+    db_mod.init_db(db_path)
+    db_mod.sync_inventory_from_records(
+        [
+            {"sku_id": "SKU-101", "product_name": "Anchor Milk Powder 400g", "category": "Dairy", "current_stock": 5, "min_safety_stock": 10, "unit_cost_lkr": 1000.0, "selling_price_lkr": 1150.0, "expiry_date": "2027-01-01"},
+            {"sku_id": "SKU-102", "product_name": "White Sugar 1kg", "category": "Staples", "current_stock": 5, "min_safety_stock": 10, "unit_cost_lkr": 250.0, "selling_price_lkr": 280.0, "expiry_date": "2027-01-01"},
+        ],
+        source="custom",
+        db_path=db_path,
+    )
+
+    sup_payload = {
+        "suppliers": [
+            {
+                "supplier_id": "SUP-10",
+                "supplier_name": "Island Traders",
+                "delivery_days": ["Monday"],
+                "lead_time_days": 1,
+                "items": {
+                    "SKU-001": {"product_name": "Anchor Milk Powder 400g", "unit_price_lkr": 990.0, "moq": 4, "in_stock": True},
+                    "SKU-202": {"product_name": "Extra Ginger Soda 500ml", "unit_price_lkr": 180.0, "moq": 6, "in_stock": True},
+                },
+            }
+        ]
+    }
+    client = TestClient(app)
+    res = client.post(
+        "/api/suppliers/upload",
+        files={"suppliers_json": ("suppliers.json", json.dumps(sup_payload).encode("utf-8"), "application/json")},
+    )
+    assert res.status_code == 200
+    recon = res.json()["reconciliation"]
+    assert recon["status"] == "MISMATCHES_FOUND"
+    assert recon["counts"]["NO_SUPPLIER_FOUND"] == 2  # SKU-101 & SKU-102 have no matching SKU in suppliers
+    assert recon["counts"]["NOT_IN_INVENTORY"] == 1   # SKU-202 not in inventory
+    assert recon["counts"]["POSSIBLE_SKU_MISMATCH"] == 1  # SKU-001 Anchor Milk matches SKU-101 in inventory

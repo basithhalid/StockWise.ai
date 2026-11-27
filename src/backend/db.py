@@ -298,50 +298,114 @@ def init_db(db_path: Optional[str] = None):
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_aliases_store_norm ON product_aliases(store_id, normalized_alias);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_stock_movements_store_sku ON stock_movements(store_id, sku_id, created_at DESC, id DESC);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_store_created ON audit_logs(store_id, created_at DESC, id DESC);")
+        try:
+            cursor.execute("ALTER TABLE supplier_items ADD COLUMN supplier_product_name TEXT;")
+        except sqlite3.OperationalError:
+            pass
 
         _backfill_products_from_inventory(cursor)
 
         conn.commit()
 
 
-def seed_suppliers_from_json(json_path: str, db_path: Optional[str] = None):
-    """Seeds supplier catalogs from sample_suppliers.json."""
+def seed_suppliers_from_data(
+    data: Dict[str, Any],
+    *,
+    replace: bool = False,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> int:
+    """Validates and seeds suppliers + supplier_items from an in-memory dict."""
+    suppliers_list = data.get("suppliers")
+    if not isinstance(suppliers_list, list):
+        raise ValueError("Suppliers JSON must contain a 'suppliers' list.")
+
     resolved_path = _resolve_db_path(db_path)
     init_db(resolved_path)
+    item_count = 0
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        with conn:
+            cursor = conn.cursor()
+            if replace:
+                cursor.execute("DELETE FROM supplier_items WHERE store_id = ?", (store_id,))
+                cursor.execute("DELETE FROM suppliers WHERE store_id = ?", (store_id,))
+
+            for supp in suppliers_list:
+                sup_id = str(supp.get("supplier_id") or "").strip()
+                sup_name = str(supp.get("supplier_name") or "").strip()
+                if not sup_id or not sup_name:
+                    raise ValueError("Each supplier requires 'supplier_id' and 'supplier_name'.")
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO suppliers (supplier_id, supplier_name, delivery_days, lead_time_days, store_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sup_id,
+                        sup_name,
+                        ",".join(supp.get("delivery_days", [])),
+                        int(supp.get("lead_time_days", 2)),
+                        store_id,
+                    ),
+                )
+
+                for sku_id, item_info in (supp.get("items") or {}).items():
+                    sup_prod_name = _normalize_optional_text(item_info.get("product_name"))
+                    cursor.execute(
+                        """
+                        INSERT INTO supplier_items (
+                            supplier_id, sku_id, unit_price_lkr, moq, in_stock, store_id, supplier_product_name
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(supplier_id, sku_id) DO UPDATE SET
+                            unit_price_lkr = excluded.unit_price_lkr,
+                            moq = excluded.moq,
+                            in_stock = excluded.in_stock,
+                            store_id = excluded.store_id,
+                            supplier_product_name = COALESCE(excluded.supplier_product_name, supplier_items.supplier_product_name)
+                        """,
+                        (
+                            sup_id,
+                            str(sku_id).strip(),
+                            float(item_info["unit_price_lkr"]),
+                            int(item_info["moq"]),
+                            1 if item_info.get("in_stock", True) else 0,
+                            store_id,
+                            sup_prod_name,
+                        ),
+                    )
+                    item_count += 1
+    return item_count
+
+
+def seed_suppliers_from_json(json_path: str, db_path: Optional[str] = None):
+    """Seeds supplier catalogs from sample_suppliers.json."""
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
+    seed_suppliers_from_data(data, replace=False, db_path=db_path)
 
+
+def list_all_supplier_items(
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists all supplier_items joined with supplier_name for reconciliation."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
     with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
-        cursor = conn.cursor()
-
-        for supp in data.get("suppliers", []):
-            cursor.execute("""
-            INSERT OR REPLACE INTO suppliers (supplier_id, supplier_name, delivery_days, lead_time_days)
-            VALUES (?, ?, ?, ?)
-            """, (
-                supp["supplier_id"],
-                supp["supplier_name"],
-                ",".join(supp.get("delivery_days", [])),
-                supp.get("lead_time_days", 2)
-            ))
-
-            for sku_id, item_info in supp.get("items", {}).items():
-                cursor.execute("""
-                INSERT INTO supplier_items (supplier_id, sku_id, unit_price_lkr, moq, in_stock)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(supplier_id, sku_id) DO UPDATE SET
-                    unit_price_lkr = excluded.unit_price_lkr,
-                    moq = excluded.moq,
-                    in_stock = excluded.in_stock
-                """, (
-                    supp["supplier_id"],
-                    sku_id,
-                    item_info["unit_price_lkr"],
-                    item_info["moq"],
-                    1 if item_info.get("in_stock", True) else 0
-                ))
-
-        conn.commit()
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT si.supplier_id, s.supplier_name, si.sku_id, si.unit_price_lkr,
+                   si.moq, si.in_stock, si.supplier_product_name
+            FROM supplier_items si
+            LEFT JOIN suppliers s ON s.supplier_id = si.supplier_id
+            WHERE si.store_id = ?
+            ORDER BY si.sku_id ASC, si.supplier_id ASC
+            """,
+            (store_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def ensure_suppliers_seeded(json_path: str, db_path: Optional[str] = None) -> None:

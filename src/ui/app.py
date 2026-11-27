@@ -127,9 +127,11 @@ with st.sidebar:
     strict_offline_mode = st.checkbox("Strict Offline Private Mode (No Cloud AI)", value=False)
     uploaded_inv = None
     uploaded_sales = None
+    uploaded_suppliers = None
     if not use_sample_data:
         uploaded_inv = st.file_uploader("Upload Current Stock (CSV)", type=["csv"])
         uploaded_sales = st.file_uploader("Upload Past Sales (CSV)", type=["csv"])
+        uploaded_suppliers = st.file_uploader("Upload Suppliers (JSON, optional)", type=["json"])
 
     if st.button("✨ Create My Shopping Plan", type="primary", use_container_width=True):
         st.session_state.po_approved = False
@@ -138,6 +140,10 @@ with st.sidebar:
         with st.spinner("Checking your shop's stock, expiry dates, and supplier prices..."):
             try:
                 ensure_suppliers_seeded(str(ROOT_DIR / "data" / "sample_suppliers.json"))
+                if not use_sample_data and uploaded_suppliers is not None:
+                    from src.backend.db import seed_suppliers_from_data
+                    sup_data = json.loads(uploaded_suppliers.getvalue().decode("utf-8"))
+                    seed_suppliers_from_data(sup_data, replace=True)
 
                 if not use_sample_data:
                     inv_to_sync = None
