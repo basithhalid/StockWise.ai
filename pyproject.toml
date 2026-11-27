@@ -30,7 +30,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "pytest-asyncio>=0.23.0"
+    "pytest-asyncio>=0.23.0",
+    "deepeval>=2.0.0"
 ]
 
 [build-system]
@@ -46,4 +47,7 @@ package = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "llm_eval: Live Gemini-as-a-judge DeepEval tests (opt-in via RUN_DEEPEVAL_LLM=1)"
+]
 
