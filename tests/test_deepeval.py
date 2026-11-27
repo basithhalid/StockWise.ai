@@ -101,3 +101,184 @@ async def test_gemini_deepeval_judge_async_and_json_fallback(monkeypatch):
     assert isinstance(fallback_structured, _ScoreSchema)
     assert fallback_structured.score == 0.75
     assert fallback_structured.reason == "Fallback JSON"
+
+
+def test_deterministic_base_metrics_pass_and_fail_cases():
+    from deepeval.test_case import LLMTestCase
+    from evals.deepeval_metrics import (
+        BudgetAndMOQMetric,
+        PrivacyComplianceMetric,
+        RAGSupplierHitRateMetric,
+        ScenarioCheckRatioMetric,
+    )
+
+    # 1. ScenarioCheckRatioMetric
+    sc_metric = ScenarioCheckRatioMetric(threshold=1.0)
+    sc_pass = LLMTestCase(
+        input="tight_budget_moq",
+        actual_output="PASS 6/6",
+        additional_metadata={"checks_passed": 6, "checks_total": 6, "error": None},
+    )
+    assert sc_metric.measure(sc_pass) == 1.0
+    assert sc_metric.is_successful() is True
+
+    sc_fail = LLMTestCase(
+        input="tight_budget_moq",
+        actual_output="FAIL 5/6",
+        additional_metadata={"checks_passed": 5, "checks_total": 6, "error": "overrun"},
+    )
+    assert sc_metric.measure(sc_fail) < 1.0
+    assert sc_metric.is_successful() is False
+
+    # 2. BudgetAndMOQMetric
+    bm_metric = BudgetAndMOQMetric(threshold=1.0)
+    bm_pass = LLMTestCase(
+        input="Allocate 15000 LKR",
+        actual_output="Allocated 14500 LKR",
+        additional_metadata={
+            "budget_lkr": 15000.0,
+            "total_allocated_cost": 14500.0,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 6, "moq": 4}],
+        },
+    )
+    assert bm_metric.measure(bm_pass) == 1.0
+    assert bm_metric.is_successful() is True
+
+    bm_fail = LLMTestCase(
+        input="Allocate 15000 LKR",
+        actual_output="Over budget",
+        additional_metadata={
+            "budget_lkr": 15000.0,
+            "total_allocated_cost": 15500.0,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": 2, "moq": 4}],
+        },
+    )
+    assert bm_metric.measure(bm_fail) < 1.0
+    assert bm_metric.is_successful() is False
+
+    # 3. PrivacyComplianceMetric
+    priv_metric = PrivacyComplianceMetric(threshold=1.0)
+    priv_pass = LLMTestCase(
+        input="Order Anchor Milk Powder from SUP-02",
+        actual_output="Check ITEM_01 from SUPPLIER_A [PHONE_REDACTED]",
+        additional_metadata={
+            "sensitive_tokens": ["Anchor Milk Powder", "SUP-02", "+94771234567"],
+            "required_markers": ["ITEM_01", "SUPPLIER_A", "[PHONE_REDACTED]"],
+            "unmasked_reply": "Check Anchor Milk Powder from Pettah Central.",
+            "expected_restored": ["Anchor Milk Powder", "Pettah Central"],
+        },
+    )
+    assert priv_metric.measure(priv_pass) == 1.0
+    assert priv_metric.is_successful() is True
+
+    priv_fail = LLMTestCase(
+        input="Order Anchor Milk Powder",
+        actual_output="Leaked Anchor Milk Powder SUP-02",
+        additional_metadata={
+            "sensitive_tokens": ["Anchor Milk Powder", "SUP-02"],
+            "required_markers": ["ITEM_01"],
+            "unmasked_reply": "Missing restoration",
+            "expected_restored": ["Anchor Milk Powder"],
+        },
+    )
+    assert priv_metric.measure(priv_fail) == 0.0
+    assert priv_metric.is_successful() is False
+
+    # 4. RAGSupplierHitRateMetric
+    rag_metric = RAGSupplierHitRateMetric(threshold=1.0)
+    rag_pass = LLMTestCase(
+        input="Which supplier gives a bulk discount and 7-day credit?",
+        actual_output="Kumara Wholesale (SUP-01)",
+        retrieval_context=[
+            "Supplier SUP-01 (Kumara Wholesale Distributors): 7-day credit; 2% bulk discount >= LKR 25,000."
+        ],
+        additional_metadata={"expected_keywords": ["SUP-01", "7-day credit", "2% bulk discount"]},
+    )
+    assert rag_metric.measure(rag_pass) == 1.0
+    assert rag_metric.is_successful() is True
+
+    rag_fail = LLMTestCase(
+        input="Which supplier gives express 1-day delivery?",
+        actual_output="Unknown",
+        retrieval_context=["Unrelated text"],
+        additional_metadata={"expected_keywords": ["SUP-02", "1-day"]},
+    )
+    assert rag_metric.measure(rag_fail) == 0.0
+    assert rag_metric.is_successful() is False
+
+
+@pytest.mark.asyncio
+async def test_deterministic_base_metrics_edge_cases():
+    from deepeval.test_case import LLMTestCase
+    from evals.deepeval_metrics import (
+        BudgetAndMOQMetric,
+        PrivacyComplianceMetric,
+        RAGSupplierHitRateMetric,
+        ScenarioCheckRatioMetric,
+    )
+
+    # ScenarioCheckRatioMetric: zero total checks & error attribute override
+    sc_metric = ScenarioCheckRatioMetric(threshold=1.0)
+    sc_zero = LLMTestCase(
+        input="empty",
+        actual_output="0/0",
+        metadata={"checks_passed": 0, "checks_total": 0, "error": None},
+    )
+    assert await sc_metric.a_measure(sc_zero) == 0.0
+    assert sc_metric.is_successful() is False
+
+    sc_metric.success = True
+    sc_metric.error = "forced error"
+    assert sc_metric.is_successful() is False
+
+    # BudgetAndMOQMetric: bool units_ordered must not pass positive_int_units
+    bm_metric = BudgetAndMOQMetric(threshold=1.0)
+    bm_bool = LLMTestCase(
+        input="Allocate",
+        actual_output="Bool units",
+        metadata={
+            "budget_lkr": 1000.0,
+            "total_allocated_cost": 500.0,
+            "optimized_items": [{"sku_id": "SKU-001", "units_ordered": True, "moq": 1}],
+        },
+    )
+    assert bm_metric.measure(bm_bool) == 0.75
+    assert "positive_int_units" in bm_metric.reason
+    assert bm_metric.is_successful() is False
+
+    # PrivacyComplianceMetric: partial failure (2/3 checks)
+    priv_metric = PrivacyComplianceMetric(threshold=1.0)
+    priv_partial = LLMTestCase(
+        input="Order",
+        actual_output="ITEM_01 from SUPPLIER_A",
+        metadata={
+            "sensitive_tokens": ["SecretItem"],
+            "required_markers": ["ITEM_01", "SUPPLIER_A"],
+            "unmasked_reply": "Missing restoration",
+            "expected_restored": ["SecretItem"],
+        },
+    )
+    assert priv_metric.measure(priv_partial) == round(2 / 3, 4)
+    assert priv_metric.is_successful() is False
+
+    # RAGSupplierHitRateMetric: empty retrieval_context and case-insensitive matching
+    rag_metric = RAGSupplierHitRateMetric(threshold=0.5)
+    rag_empty = LLMTestCase(
+        input="Query",
+        actual_output="None",
+        retrieval_context=[],
+        metadata={"expected_keywords": ["SUP-01"]},
+    )
+    assert rag_metric.measure(rag_empty) == 0.0
+    assert rag_metric.is_successful() is False
+
+    rag_partial = LLMTestCase(
+        input="Query",
+        actual_output="SUP-01",
+        retrieval_context=["supplier sup-01 offers net terms"],
+        metadata={"expected_keywords": ["SUP-01", "bulk discount"]},
+    )
+    assert rag_metric.measure(rag_partial) == 0.5
+    assert rag_metric.is_successful() is True
+
+
