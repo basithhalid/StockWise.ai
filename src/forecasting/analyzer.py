@@ -522,8 +522,8 @@ def analyze_profitability_and_pricing(
 ) -> List[Dict[str, Any]]:
     """
     Calculates individual product profit margins, identifies low-profitability products (<10% margin),
-    analyzes purchase cost vs selling price, recommends suitable selling prices, identifies
-    profitable product combinations, and estimates the effect of a 5% promotional discount on profit.
+    analyzes purchase cost vs selling price, recommends suitable selling prices, and estimates
+    the effect of a 5% promotional discount on profit.
     """
     velocity_map = {}
     if sales_df is not None and not sales_df.empty:
@@ -552,8 +552,6 @@ def analyze_profitability_and_pricing(
         disc_5_unit_profit = round(disc_5_price - cost, 2)
         disc_5_margin_pct = round((disc_5_unit_profit / disc_5_price) * 100.0, 2) if disc_5_price > 0 else 0.0
 
-        # Profitable combo recommendation
-        combo_partner = "Anchor Full Cream Milk Powder 400g" if cat in ("Beverages", "Snacks") else "Mysore Dhal 1kg" if cat in ("Grains", "Staples") else "Munchee Super Cream Cracker 500g"
         priority_tier = "HIGH PRIORITY (High Weekly Profit)" if weekly_profit_lkr >= 1500 else "REPRICE NEEDED (Low Margin)" if is_low_margin else "STANDARD"
 
         if is_low_margin:
@@ -564,7 +562,7 @@ def analyze_profitability_and_pricing(
         else:
             advice = (
                 f"{name} earns a healthy {margin_pct:.1f}% margin (LKR {unit_profit:,.2f}/unit; LKR {weekly_profit_lkr:,.2f}/week). "
-                f"Prioritize restock and pair with {combo_partner}."
+                f"Prioritize restock."
             )
 
         report.append({
@@ -580,7 +578,6 @@ def analyze_profitability_and_pricing(
             "recommended_selling_price_lkr": rec_price,
             "profit_after_5pct_discount_lkr": disc_5_unit_profit,
             "margin_after_5pct_discount_pct": disc_5_margin_pct,
-            "profitable_combo_pairing": f"{name} + {combo_partner}",
             "priority_recommendation": priority_tier,
             "agent_pricing_advice": advice
         })

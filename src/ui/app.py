@@ -772,7 +772,6 @@ else:
                 "selling_price_lkr": "Selling Price (LKR)",
                 "unit_profit_lkr": "Profit per Unit (LKR)",
                 "profit_margin_pct": "Profit Margin (%)",
-                "recommended_selling_price_lkr": "Suggested Price (LKR)",
-                "profitable_combo_pairing": "Good Combo Idea"
+                "recommended_selling_price_lkr": "Suggested Price (LKR)"
             })
-            st.dataframe(pr_df[["Product", "Buying Cost (LKR)", "Selling Price (LKR)", "Profit per Unit (LKR)", "Profit Margin (%)", "Suggested Price (LKR)", "Good Combo Idea"]], use_container_width=True, hide_index=True)
+            st.dataframe(pr_df[["Product", "Buying Cost (LKR)", "Selling Price (LKR)", "Profit per Unit (LKR)", "Profit Margin (%)", "Suggested Price (LKR)"]], use_container_width=True, hide_index=True)

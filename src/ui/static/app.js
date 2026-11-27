@@ -1331,7 +1331,6 @@ function renderDashboard(state) {
         <td class="py-3 px-4 text-right font-bold text-emerald-700">+LKR ${fmtLKR(p.unit_profit_lkr)}</td>
         <td class="py-3 px-4 text-right font-bold ${p.is_low_profitability ? "text-rose-600" : "text-emerald-700"}">${p.profit_margin_pct}%</td>
         <td class="py-3 px-4 text-right font-bold text-blue-700">LKR ${fmtLKR(p.recommended_selling_price_lkr)}</td>
-        <td class="py-3 px-4 text-slate-600">${escapedUserText(p.profitable_combo_pairing)}</td>
       </tr>`
     )
     .join("");
