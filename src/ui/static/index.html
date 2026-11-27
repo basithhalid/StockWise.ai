@@ -5,17 +5,71 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>StockWise AI — Smart Shop Assistant</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+    };
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-    body { font-family: 'Inter', sans-serif; }
+    :root {
+      --sw-surface: #ffffff;
+      --sw-bg: #f8fafc;
+      --sw-border: #e2e8f0;
+      --sw-fg: #0f172a;
+      --sw-muted: #64748b;
+    }
+    html.dark {
+      --sw-surface: #0f172a;
+      --sw-bg: #020617;
+      --sw-border: #1e293b;
+      --sw-fg: #f8fafc;
+      --sw-muted: #94a3b8;
+    }
+    body { font-family: 'Inter', sans-serif; font-variant-numeric: tabular-nums; }
+    ::selection { background: #2563eb; color: #ffffff; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: #f8fafc; }
+    ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+    html.dark ::-webkit-scrollbar-thumb { background: #334155; }
+    html.dark body { background-color: #020617; color: #e2e8f0; }
+    html.dark .bg-white { background-color: #0f172a !important; }
+    html.dark .bg-slate-50,
+    html.dark .bg-slate-50\/50,
+    html.dark .bg-slate-50\/70,
+    html.dark .bg-slate-50\/80 { background-color: #0b1220 !important; }
+    html.dark .bg-slate-100 { background-color: #1e293b !important; }
+    html.dark .bg-emerald-50,
+    html.dark .bg-emerald-50\/70 { background-color: rgba(6, 78, 59, 0.35) !important; border-color: rgba(16, 185, 129, 0.35) !important; }
+    html.dark .bg-blue-50 { background-color: rgba(30, 58, 138, 0.32) !important; border-color: rgba(59, 130, 246, 0.35) !important; }
+    html.dark .bg-indigo-50 { background-color: rgba(49, 46, 129, 0.32) !important; border-color: rgba(99, 102, 241, 0.35) !important; }
+    html.dark .bg-sky-50 { background-color: rgba(12, 74, 110, 0.32) !important; border-color: rgba(56, 189, 248, 0.35) !important; }
+    html.dark .bg-amber-50,
+    html.dark .bg-amber-50\/60 { background-color: rgba(120, 53, 15, 0.30) !important; border-color: rgba(245, 158, 11, 0.35) !important; }
+    html.dark .bg-orange-50 { background-color: rgba(124, 45, 18, 0.32) !important; border-color: rgba(249, 115, 22, 0.35) !important; }
+    html.dark .bg-purple-50 { background-color: rgba(88, 28, 135, 0.30) !important; border-color: rgba(168, 85, 247, 0.35) !important; }
+    html.dark .bg-rose-50 { background-color: rgba(136, 19, 55, 0.32) !important; border-color: rgba(244, 63, 94, 0.35) !important; }
+    html.dark .text-orange-700,
+    html.dark .text-orange-900 { color: #fdba74 !important; }
+    html.dark .text-blue-700,
+    html.dark .text-blue-900 { color: #93c5fd !important; }
+    html.dark .text-emerald-700,
+    html.dark .text-emerald-800 { color: #6ee7b7 !important; }
+    html.dark .text-purple-700 { color: #d8b4fe !important; }
+    html.dark .border-slate-200,
+    html.dark .border-slate-100,
+    html.dark .border-slate-300 { border-color: #1e293b !important; }
+    html.dark .text-slate-900 { color: #f8fafc !important; }
+    html.dark .text-slate-800 { color: #e2e8f0 !important; }
+    html.dark .text-slate-700 { color: #cbd5e1 !important; }
+    html.dark .text-slate-600 { color: #94a3b8 !important; }
+    html.dark .text-slate-500 { color: #94a3b8 !important; }
+    html.dark .hover\:bg-slate-50:hover { background-color: #1e293b !important; }
   </style>
 </head>
-<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col">
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col transition-colors">
 
   <!-- Clean, Friendly Top Header -->
   <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
@@ -30,12 +84,16 @@
         </div>
       </div>
 
-      <!-- Simple 3-Step Order Progress + Chat Button -->
-      <div class="flex items-center gap-3">
-        <div class="hidden sm:flex items-center gap-2 bg-slate-100 px-3.5 py-1.5 rounded-full text-xs font-medium text-slate-600">
+      <!-- Simple 3-Step Order Progress + Theme + Chat Button -->
+      <div class="flex items-center gap-2.5">
+        <div class="hidden sm:flex items-center gap-2 bg-slate-100 px-3.5 py-1.5 rounded-full text-xs font-medium text-slate-600 border border-slate-200">
           <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-blue-500"></span>
           <span id="status-label">Step 1 of 3: Upload CSVs or Select Sample Data</span>
         </div>
+        <button id="btn-theme-toggle" type="button" onclick="toggleTheme()" title="Toggle Light / Dark Theme"
+          class="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition">
+          <i id="theme-toggle-icon" data-lucide="moon" class="w-4 h-4"></i>
+        </button>
         <button onclick="switchTab('tab-chat')" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition">
           <i data-lucide="message-circle" class="w-4 h-4"></i>
           <span>Ask AI Assistant</span>
@@ -209,6 +267,54 @@
 
       <!-- TAB 1: NEXT ORDER (SIMPLE SHOPPING LIST & APPROVAL) -->
       <section id="tab-po" class="tab-panel space-y-5">
+        <!-- Shopping List AI Execution Monitor (shadcn Card + Collapsible + Progress + Timeline) -->
+        <div id="execution-monitor-panel" class="hidden bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+            <div class="flex items-center gap-2.5">
+              <div class="w-8 h-8 rounded-lg bg-slate-900 dark:bg-slate-800 text-white flex items-center justify-center shrink-0">
+                <i data-lucide="brain-circuit" class="w-4 h-4"></i>
+              </div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <h3 class="text-xs font-semibold text-slate-900">AI Agent Execution Monitor</h3>
+                  <span id="exec-status-badge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">Pending</span>
+                </div>
+                <p id="exec-subtitle" class="text-[11px] text-slate-500">Live backend execution timeline</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <span id="exec-progress-text" class="text-[11px] font-medium text-slate-600 tabular-nums">0/9 steps</span>
+              <span class="text-slate-300">|</span>
+              <span id="exec-duration-label" class="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 tabular-nums">
+                <i data-lucide="clock" class="w-3 h-3"></i>
+                <span>0.00s</span>
+              </span>
+              <button type="button" id="btn-open-exec-sheet" onclick="openExecutionSheet()"
+                class="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition">
+                Inspect Sheet
+              </button>
+              <button type="button" id="btn-toggle-exec-panel" onclick="toggleExecutionPanel()"
+                class="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition">
+                Collapse
+              </button>
+            </div>
+          </div>
+
+          <div class="h-1.5 w-full bg-slate-100 overflow-hidden">
+            <div id="exec-progress-bar" class="h-full bg-blue-600 transition-all duration-300" style="width: 0%"></div>
+          </div>
+
+          <div id="exec-error-alert" class="hidden m-4 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 flex items-start gap-2">
+            <i data-lucide="alert-circle" class="w-4 h-4 text-rose-600 shrink-0 mt-0.5"></i>
+            <div id="exec-error-alert-msg"></div>
+          </div>
+
+          <div id="exec-timeline-body" class="p-4 space-y-3">
+            <div id="exec-timeline-list" class="max-h-72 overflow-y-auto pr-1 space-y-2"></div>
+            <div id="exec-final-summary" class="hidden pt-3 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs"></div>
+          </div>
+        </div>
+
         <!-- Friendly AI Summary Box -->
         <div class="bg-blue-50 border border-blue-200 rounded-2xl p-5 flex items-start gap-3.5">
           <div class="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center shrink-0">
@@ -409,8 +515,8 @@
 
       <!-- TAB 2: AI CHATBOT -->
       <section id="tab-chat" class="tab-panel hidden">
-        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden flex flex-col h-[540px]">
-          <div class="px-5 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm flex flex-col h-[580px]">
+          <div class="px-5 py-3.5 bg-slate-50 border-b border-slate-200 rounded-t-2xl flex flex-wrap items-center justify-between gap-3 relative">
             <div class="flex items-center gap-2.5">
               <div class="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center">
                 <i data-lucide="bot" class="w-4 h-4 text-white"></i>
@@ -420,7 +526,65 @@
                 <p class="text-xs text-slate-500">Ask questions in plain English about your stock, expiring items, sales, or profit</p>
               </div>
             </div>
-            <div class="flex items-center gap-2">
+
+            <div class="flex flex-wrap items-center gap-2 relative">
+              <!-- Model Transparency Badge + Popover Trigger -->
+              <div class="relative">
+                <button id="chat-model-badge" type="button" onclick="toggleModelPopover()" title="Click for model provider, status &amp; health details"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 transition">
+                  <span id="chat-model-dot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+                  <i data-lucide="cpu" class="w-3.5 h-3.5 text-slate-500"></i>
+                  <span id="chat-model-label">Model: Checking...</span>
+                </button>
+
+                <!-- shadcn-style Popover -->
+                <div id="model-info-popover" class="hidden absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 bg-white shadow-lg p-4 z-40 space-y-3 text-xs">
+                  <div class="flex items-center justify-between border-b border-slate-100 pb-2">
+                    <div class="flex items-center gap-1.5 font-semibold text-slate-900">
+                      <i data-lucide="activity" class="w-3.5 h-3.5 text-blue-600"></i>
+                      <span>Model Transparency</span>
+                    </div>
+                    <span id="popover-model-status-pill" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-700">Unknown</span>
+                  </div>
+                  <dl class="space-y-1.5 text-[11px]">
+                    <div class="flex justify-between gap-2">
+                      <dt class="text-slate-500">Provider</dt>
+                      <dd id="popover-model-provider" class="font-medium text-slate-900">—</dd>
+                    </div>
+                    <div class="flex justify-between gap-2">
+                      <dt class="text-slate-500">Active Model</dt>
+                      <dd id="popover-model-name" class="font-mono font-medium text-slate-900">—</dd>
+                    </div>
+                    <div class="flex justify-between gap-2">
+                      <dt class="text-slate-500">Connection</dt>
+                      <dd id="popover-model-connection" class="font-medium text-slate-700 text-right">—</dd>
+                    </div>
+                    <div class="flex justify-between gap-2">
+                      <dt class="text-slate-500">Last Health Check</dt>
+                      <dd id="popover-model-checked" class="font-mono text-slate-600">—</dd>
+                    </div>
+                    <div class="flex justify-between gap-2">
+                      <dt class="text-slate-500">Last Healthy Check</dt>
+                      <dd id="popover-model-last-ok" class="font-mono text-slate-600">—</dd>
+                    </div>
+                  </dl>
+                  <div class="pt-1 flex justify-end">
+                    <button id="btn-recheck-health" type="button" onclick="fetchModelHealth(true)"
+                      class="px-2.5 py-1 rounded-md bg-slate-900 dark:bg-blue-600 hover:opacity-90 text-white text-[11px] font-medium inline-flex items-center gap-1 transition">
+                      <i data-lucide="zap" class="w-3 h-3"></i>
+                      <span>Re-check Health</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Token Consumption Indicator (opens Usage Sheet) -->
+              <button id="chat-token-badge" type="button" onclick="openTokenSheet()" title="Click for session token breakdown &amp; cost analytics"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 transition tabular-nums">
+                <i data-lucide="coins" class="w-3.5 h-3.5 text-amber-600"></i>
+                <span id="chat-token-label">Tokens: —</span>
+              </button>
+
               <span id="chat-privacy-pill" class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">Privacy Shield Active</span>
               <button id="btn-toggle-masked-preview" type="button" onclick="toggleMaskedPreview()"
                 class="px-3 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 transition">
@@ -456,7 +620,7 @@
           </div>
 
           <!-- Input Bar -->
-          <form onsubmit="handleChatSubmit(event)" class="p-3.5 bg-white border-t border-slate-200 flex items-center gap-2.5">
+          <form onsubmit="handleChatSubmit(event)" class="p-3.5 bg-white border-t border-slate-200 rounded-b-2xl flex items-center gap-2.5">
             <input id="chat-input" type="text" placeholder="Type your question here (e.g. Which items are overstocked?)..."
               class="flex-1 px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
             <button id="btn-chat-send" type="submit"
@@ -649,6 +813,39 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=12"></script>
+  <!-- Slide-over Sheet: Detailed AI Execution Monitor -->
+  <div id="execution-sheet-backdrop" class="hidden fixed inset-0 z-50 bg-slate-950/40 flex justify-end">
+    <div class="w-full max-w-lg bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div>
+          <h3 class="text-sm font-semibold text-slate-900">Detailed Execution Monitor</h3>
+          <p id="exec-sheet-id" class="text-[11px] font-mono text-slate-500">No execution recorded yet</p>
+        </div>
+        <button type="button" onclick="closeExecutionSheet()" class="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-100">Close</button>
+      </div>
+      <div id="exec-sheet-content" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+        <p class="text-slate-500">Run "Create My Shopping Plan" to inspect live step timings, tools, and summary metrics.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide-over Sheet: Token Consumption Analytics -->
+  <div id="token-sheet-backdrop" class="hidden fixed inset-0 z-50 bg-slate-950/40 flex justify-end">
+    <div class="w-full max-w-lg bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <i data-lucide="coins" class="w-4 h-4 text-amber-600"></i>
+          <div>
+            <h3 class="text-sm font-semibold text-slate-900">Token Consumption Monitor</h3>
+            <p class="text-[11px] text-slate-500">Exact provider-reported token usage (never estimated)</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeTokenSheet()" class="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-100">Close</button>
+      </div>
+      <div id="token-sheet-content" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

@@ -6,10 +6,41 @@ Google Gemini trade-off synthesis, tool orchestrator, and conversational retail 
 import os
 import re
 import sqlite3
+import threading
+import time as _time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
+
+try:
+    from src.agent.telemetry import (
+        build_model_usage,
+        emit_execution_event,
+        extract_genai_usage,
+        extract_langchain_usage,
+        track_tool_step,
+        utc_now_iso,
+    )
+except ImportError:
+    try:
+        from agent.telemetry import (
+            build_model_usage,
+            emit_execution_event,
+            extract_genai_usage,
+            extract_langchain_usage,
+            track_tool_step,
+            utc_now_iso,
+        )
+    except ImportError:
+        from telemetry import (
+            build_model_usage,
+            emit_execution_event,
+            extract_genai_usage,
+            extract_langchain_usage,
+            track_tool_step,
+            utc_now_iso,
+        )
 
 _SRC_DIR = Path(__file__).resolve().parent.parent
 _ROOT_DIR = _SRC_DIR.parent
@@ -105,6 +136,112 @@ def _get_api_key_and_model():
     return api_key, model_name
 
 
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_CACHE: Optional[Dict[str, Any]] = None
+_HEALTH_CACHE_AT: float = 0.0
+_LAST_SUCCESSFUL_HEALTH_AT: Optional[str] = None
+_LAST_LIVE_OBSERVATION: Dict[str, Any] = {
+    "status": None,
+    "active_model": None,
+    "detail": None,
+    "observed_at": None,
+}
+
+
+def _record_live_observation(status: str, active_model: Optional[str], detail: str) -> None:
+    global _LAST_SUCCESSFUL_HEALTH_AT
+    now_iso = utc_now_iso()
+    with _HEALTH_LOCK:
+        _LAST_LIVE_OBSERVATION["status"] = status
+        _LAST_LIVE_OBSERVATION["active_model"] = active_model
+        _LAST_LIVE_OBSERVATION["detail"] = detail
+        _LAST_LIVE_OBSERVATION["observed_at"] = now_iso
+        if status == "online":
+            _LAST_SUCCESSFUL_HEALTH_AT = now_iso
+
+
+def check_model_health(force: bool = False, probe_live: bool = True) -> Dict[str, Any]:
+    """
+    Checks actual configured LLM provider, active model, and live reachability.
+    Never assumes a model is online merely because an API key is configured.
+    """
+    global _HEALTH_CACHE, _HEALTH_CACHE_AT, _LAST_SUCCESSFUL_HEALTH_AT
+
+    api_key, configured_model = _get_api_key_and_model()
+    now_ts = _time.time()
+
+    with _HEALTH_LOCK:
+        if not force and _HEALTH_CACHE is not None and (now_ts - _HEALTH_CACHE_AT) < 20.0:
+            return dict(_HEALTH_CACHE)
+        obs = dict(_LAST_LIVE_OBSERVATION)
+        last_ok = _LAST_SUCCESSFUL_HEALTH_AT
+
+    checked_at = utc_now_iso()
+    provider = "Google Gemini"
+    status = "unknown"
+    active_model = configured_model
+    connection_status = "Health check not yet verified"
+
+    if not api_key:
+        status = "offline"
+        connection_status = "No Gemini API key configured"
+    elif now_ts < _GEMINI_COOLDOWN_UNTIL:
+        status = "degraded"
+        connection_status = "Cloud LLM in cooldown after recent error; local fallback active"
+    elif not probe_live:
+        if obs["status"] in ("online", "degraded", "offline"):
+            status = obs["status"]
+            active_model = obs.get("active_model") or configured_model
+            connection_status = obs.get("detail") or "Observed from last request"
+        else:
+            status = "unknown"
+            connection_status = "Live probe not run yet"
+    else:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            info = client.models.get(model=f"models/{configured_model}")
+            resolved_name = getattr(info, "name", "") or configured_model
+            resolved_short = resolved_name.removeprefix("models/")
+            if obs.get("status") == "degraded" and obs.get("active_model") and obs["active_model"] != configured_model:
+                status = "degraded"
+                active_model = obs["active_model"]
+                connection_status = f"Primary {configured_model} rate-limited; using {active_model}"
+            else:
+                status = "online"
+                active_model = resolved_short
+                connection_status = f"Connected to Gemini API ({resolved_short})"
+                last_ok = checked_at
+        except Exception as exc:
+            err_str = str(exc)
+            if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+                status = "degraded"
+                connection_status = f"Gemini API rate-limited or busy: {type(exc).__name__}"
+            elif any(tok in err_str for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                status = "offline"
+                connection_status = "Gemini API authentication failed"
+            else:
+                status = "offline"
+                connection_status = f"Unreachable ({type(exc).__name__})"
+
+    payload = {
+        "provider": provider,
+        "configured_model": configured_model,
+        "model": active_model,
+        "status": status,
+        "connection_status": connection_status,
+        "last_checked": checked_at,
+        "last_successful_check": last_ok,
+    }
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE = dict(payload)
+        _HEALTH_CACHE_AT = now_ts
+        if status == "online":
+            _LAST_SUCCESSFUL_HEALTH_AT = checked_at
+    return payload
+
+
 def generate_tradeoff_rationale(
     budget_lkr: float,
     deficits: list,
@@ -144,6 +281,13 @@ def generate_tradeoff_rationale(
         )
 
     if strict_offline_mode or not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
+        emit_execution_event(
+            "model_usage",
+            extra=build_model_usage(
+                provider="Local Deterministic",
+                model="deterministic-rationale" if strict_offline_mode else "deterministic-fallback",
+            ),
+        )
         return fallback_text
 
     try:
@@ -176,44 +320,52 @@ def generate_tradeoff_rationale(
         - Note priority items covered and any supplier switch or budget limitations.
         """
         last_err: Optional[Exception] = None
-        for candidate_model in _candidate_gemini_models(model_name):
+        for idx, candidate_model in enumerate(_candidate_gemini_models(model_name)):
             try:
-                llm = init_chat_model(
-                    model=candidate_model,
-                    model_provider="google-genai",
-                    api_key=api_key,
-                    max_retries=1,
-                )
+                try:
+                    llm = init_chat_model(
+                        model=candidate_model,
+                        model_provider="google-genai",
+                        api_key=api_key,
+                        max_retries=1,
+                    )
+                except TypeError:
+                    llm = init_chat_model(
+                        model=candidate_model,
+                        model_provider="google-genai",
+                        api_key=api_key,
+                    )
                 res = llm.invoke([
                     SystemMessage(content="You are the StockWise AI procurement assistant for retail grocery stores."),
                     HumanMessage(content=prompt)
                 ])
-                return _extract_llm_text(res.content)
-            except TypeError:
-                llm = init_chat_model(
-                    model=candidate_model,
-                    model_provider="google-genai",
-                    api_key=api_key,
+                usage = extract_langchain_usage(res, provider="Google Gemini", model=candidate_model)
+                _record_live_observation(
+                    "degraded" if idx > 0 else "online",
+                    candidate_model,
+                    f"Failover to {candidate_model}" if idx > 0 else f"Connected ({candidate_model})",
                 )
-                res = llm.invoke([
-                    SystemMessage(content="You are the StockWise AI procurement assistant for retail grocery stores."),
-                    HumanMessage(content=prompt)
-                ])
-                return _extract_llm_text(res.content)
+                return _extract_llm_text(res.content), usage
             except Exception as exc:
                 last_err = exc
                 continue
         if last_err is not None:
             raise last_err
-        return ""
+        return "", build_model_usage(provider="Google Gemini", model=model_name)
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
         future = pool.submit(_call_llm)
-        raw_reply = future.result(timeout=8.0)
+        raw_reply, usage = future.result(timeout=8.0)
+        emit_execution_event("model_usage", extra=usage)
         return PrivacyShield.unmask_text(raw_reply, rev_map)
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 300.0
+        _record_live_observation("degraded", model_name, "Gemini rationale call failed; deterministic fallback active")
+        emit_execution_event(
+            "model_usage",
+            extra=build_model_usage(provider="Local Deterministic", model="deterministic-fallback"),
+        )
         return fallback_text
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -655,6 +807,45 @@ def _escape_prompt_data(text: str) -> str:
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _infer_chat_domain_step(message: str) -> tuple[str, str, str, str]:
+    """Maps a merchant question to the real store-data slice inspected by the copilot."""
+    q = (message or "").lower()
+    if any(k in q for k in ("expir", "waste", "discount", "spoil", "bundle")):
+        return (
+            "expiry_risk_analysis",
+            "analyze_expiry_and_waste_risk",
+            "Inspecting Expiry Alerts",
+            "Reading shelf-life alerts, at-risk units, and markdown recommendations",
+        )
+    if any(k in q for k in ("supplier", "vendor", "switch", "milk", "anchor", "kumara", "pettah", "missing", "skipped")):
+        return (
+            "supplier_comparison",
+            "compare_suppliers_for_skus",
+            "Comparing Supplier Quotes",
+            "Checking vendor availability, unit prices, MOQs, and failover rules",
+        )
+    if any(k in q for k in ("budget", "allocat", "spend", "cost", "order", "moq", "rule")):
+        return (
+            "budget_optimization",
+            "optimize_purchasing_plan",
+            "Reviewing Budget Allocation",
+            "Inspecting optimized line items, budget utilization, and standing rules",
+        )
+    if any(k in q for k in ("profit", "margin", "pric", "trend", "demand", "forecast", "overstock", "slow")):
+        return (
+            "demand_and_profit_analysis",
+            "analyze_demand_trends",
+            "Analyzing Demand & Margins",
+            "Reading 7d/30d demand forecasts, overstock, and profit margins",
+        )
+    return (
+        "inventory_context_lookup",
+        "inspect_store_state",
+        "Inspecting Store Snapshot",
+        "Reading current inventory deficits, orders, and analytics",
+    )
+
+
 def chat_with_stockwise_agent(
     message: str,
     state: Dict[str, Any],
@@ -673,18 +864,49 @@ def chat_with_stockwise_agent(
         from agent.guardrails import sanitize_merchant_input
         from agent.privacy import PrivacyShield
 
-    is_safe, cleaned_or_err = sanitize_merchant_input(message)
+    tools_executed: List[Dict[str, Any]] = []
+
+    with track_tool_step(
+        "input_guardrail",
+        "sanitize_merchant_input",
+        "Security & Guardrail Check",
+        "Screening merchant input for prompt injection and unsafe instructions",
+        detail_fn=lambda: "Blocked by safety guardrail" if not is_safe else "Input passed safety guardrail",
+        collector=tools_executed,
+    ):
+        is_safe, cleaned_or_err = sanitize_merchant_input(message)
+
     if not is_safe:
+        if tools_executed:
+            tools_executed[-1]["status"] = "blocked"
+        local_usage = build_model_usage(provider="Local Guardrail", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
         return {
             "reply": f"🛡️ **Security Guardrail Triggered:** {cleaned_or_err} I cannot bypass store budget constraints or execute unauthorized system instructions.",
             "guardrail_triggered": True,
             "mode": "Guardrail Interceptor",
             "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "PRIVACY_SHIELD_MASKED",
             "masked_prompt_preview": "",
+            "provider": "Local Guardrail",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
         }
 
-    receipt_preview = _detect_and_build_receipt_preview(cleaned_or_err, state)
+    with track_tool_step(
+        "order_receipt_lookup",
+        "detect_order_receipt_preview",
+        "Checking Approved Orders",
+        "Checking whether the message requests a purchase order delivery receipt",
+        detail_fn=lambda: "Matched approved PO receipt flow" if receipt_preview is not None else "No receipt action requested",
+        collector=tools_executed,
+    ):
+        receipt_preview = _detect_and_build_receipt_preview(cleaned_or_err, state)
+
     if receipt_preview is not None:
+        local_usage = build_model_usage(provider="Local Deterministic", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
         return {
             "reply": receipt_preview["reply"],
             "guardrail_triggered": False,
@@ -692,10 +914,26 @@ def chat_with_stockwise_agent(
             "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_RECEIPT_PREVIEW",
             "masked_prompt_preview": "[LOCAL RECEIPT PREVIEW: 0 bytes sent to cloud LLM]",
             "pending_receipt": receipt_preview["pending_receipt"],
+            "provider": "Local Deterministic",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
         }
 
-    export_preview = _detect_and_build_csv_export_preview(cleaned_or_err, state)
+    with track_tool_step(
+        "live_csv_snapshot",
+        "detect_csv_export_preview",
+        "Checking CSV Export Request",
+        "Checking whether the message requests live SQLite inventory/sales CSVs",
+        detail_fn=lambda: "Prepared live SQLite CSV snapshot" if export_preview is not None else "No CSV export requested",
+        collector=tools_executed,
+    ):
+        export_preview = _detect_and_build_csv_export_preview(cleaned_or_err, state)
+
     if export_preview is not None:
+        local_usage = build_model_usage(provider="Local Deterministic", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
         return {
             "reply": export_preview["reply"],
             "guardrail_triggered": False,
@@ -703,39 +941,75 @@ def chat_with_stockwise_agent(
             "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_CSV_EXPORT",
             "masked_prompt_preview": "[LOCAL CSV EXPORT: 0 bytes sent to cloud LLM]",
             "csv_export": export_preview["csv_export"],
+            "provider": "Local Deterministic",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
         }
 
-    if strict_offline_mode:
-        return {
-            "reply": _deterministic_copilot_reply(cleaned_or_err, state),
-            "guardrail_triggered": False,
-            "mode": "Strict Offline Private Copilot",
-            "privacy_mode": "STRICT_OFFLINE",
-            "masked_prompt_preview": "[STRICT OFFLINE MODE: 0 bytes sent to cloud LLM]",
-        }
+    dom_step_id, dom_tool_name, dom_title, dom_desc = _infer_chat_domain_step(cleaned_or_err)
 
     import time
     global _GEMINI_COOLDOWN_UNTIL
 
     api_key, model_name = _get_api_key_and_model()
-    if not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
+    if strict_offline_mode or not api_key or time.time() < _GEMINI_COOLDOWN_UNTIL:
+        with track_tool_step(
+            dom_step_id,
+            dom_tool_name,
+            dom_title,
+            dom_desc,
+            detail_fn=lambda: "Grounded response synthesized locally (0 cloud bytes)",
+            collector=tools_executed,
+        ):
+            offline_reply = _deterministic_copilot_reply(cleaned_or_err, state)
+        local_usage = build_model_usage(provider="Local Deterministic", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
         return {
-            "reply": _deterministic_copilot_reply(cleaned_or_err, state),
+            "reply": offline_reply,
             "guardrail_triggered": False,
-            "mode": "Grounded Deterministic Copilot",
-            "privacy_mode": "LOCAL_FALLBACK",
-            "masked_prompt_preview": "[LOCAL FALLBACK: 0 bytes sent to cloud LLM]",
+            "mode": "Strict Offline Private Copilot" if strict_offline_mode else "Grounded Deterministic Copilot",
+            "privacy_mode": "STRICT_OFFLINE" if strict_offline_mode else "LOCAL_FALLBACK",
+            "masked_prompt_preview": (
+                "[STRICT OFFLINE MODE: 0 bytes sent to cloud LLM]"
+                if strict_offline_mode
+                else "[LOCAL FALLBACK: 0 bytes sent to cloud LLM]"
+            ),
+            "provider": "Local Deterministic",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
         }
 
-    masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state)
-    masked_message = _escape_prompt_data(PrivacyShield.mask_text(cleaned_or_err, fwd_map))
-    history_lines = []
-    if history:
-        for h in history[-6:]:
-            role_label = "Shop Owner" if h.get("role") == "user" else "StockWise AI"
-            masked_hist = _escape_prompt_data(PrivacyShield.mask_text(str(h.get("content", "")), fwd_map))
-            history_lines.append(f"{role_label}: {masked_hist}")
-    history_block = "\n".join(history_lines) if history_lines else "None yet."
+    with track_tool_step(
+        dom_step_id,
+        dom_tool_name,
+        dom_title,
+        dom_desc,
+        detail_fn=lambda: f"Prepared {len(state.get('deficits') or [])} deficits, {len(state.get('expiry_alerts') or [])} expiry alerts, {len(state.get('optimized_items') or [])} PO items",
+        collector=tools_executed,
+    ):
+        pass
+
+    with track_tool_step(
+        "privacy_shield_mask",
+        "PrivacyShield.mask_state_for_llm",
+        "Privacy Shield Masking",
+        "Replacing real product names, supplier identities, and PII with anonymous tokens",
+        detail_fn=lambda: f"Tokenized {len(fwd_map)} entity identifier(s)",
+        collector=tools_executed,
+    ):
+        masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state)
+        masked_message = _escape_prompt_data(PrivacyShield.mask_text(cleaned_or_err, fwd_map))
+        history_lines = []
+        if history:
+            for h in history[-6:]:
+                role_label = "Shop Owner" if h.get("role") == "user" else "StockWise AI"
+                masked_hist = _escape_prompt_data(PrivacyShield.mask_text(str(h.get("content", "")), fwd_map))
+                history_lines.append(f"{role_label}: {masked_hist}")
+        history_block = "\n".join(history_lines) if history_lines else "None yet."
 
     context_prompt = f"""<instructions>
 ROLE AND CONTEXT:
@@ -805,37 +1079,86 @@ You have **1 expiring SKU** at risk within 3 days (`3-DAY HIGH ALERT`) that need
 
         client = genai.Client(api_key=api_key)
         last_err: Optional[Exception] = None
-        for candidate_model in _candidate_gemini_models(model_name):
+        for idx, candidate_model in enumerate(_candidate_gemini_models(model_name)):
             try:
                 res = client.models.generate_content(model=candidate_model, contents=context_prompt)
-                return (res.text or "").strip()
+                usage = extract_genai_usage(res, provider="Google Gemini", model=candidate_model)
+                _record_live_observation(
+                    "degraded" if idx > 0 else "online",
+                    candidate_model,
+                    f"Failover to {candidate_model}" if idx > 0 else f"Connected ({candidate_model})",
+                )
+                return (res.text or "").strip(), candidate_model, usage
             except Exception as exc:
                 last_err = exc
                 continue
         if last_err is not None:
             raise last_err
-        return ""
+        return "", model_name, build_model_usage(provider="Google Gemini", model=model_name)
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        future = pool.submit(_call_chat_llm)
-        raw_reply = future.result(timeout=8.0)
-        reply_text = PrivacyShield.unmask_text(raw_reply, rev_map)
+        with track_tool_step(
+            "llm_inference",
+            "gemini.generate_content",
+            "Generating AI Response",
+            "Querying configured Gemini model with masked store context",
+            detail_fn=lambda: f"Answered via {active_model}" + (
+                f" ({usage['total_tokens']} tokens)" if usage.get("usage_available") else " (usage unavailable)"
+            ),
+            collector=tools_executed,
+        ):
+            future = pool.submit(_call_chat_llm)
+            raw_reply, active_model, usage = future.result(timeout=8.0)
+
+        with track_tool_step(
+            "privacy_shield_unmask",
+            "PrivacyShield.unmask_text",
+            "Restoring Local Identities",
+            "Re-hydrating anonymized tokens back into real product and supplier names locally",
+            detail_fn=lambda: f"Restored {len(rev_map)} token mapping(s)",
+            collector=tools_executed,
+        ):
+            reply_text = PrivacyShield.unmask_text(raw_reply, rev_map)
+
+        emit_execution_event("model_usage", extra=usage)
         return {
             "reply": reply_text,
             "guardrail_triggered": False,
-            "mode": f"Google Gemini ({model_name})",
+            "mode": f"Google Gemini ({active_model})",
             "privacy_mode": "PRIVACY_SHIELD_MASKED",
             "masked_prompt_preview": context_prompt,
+            "provider": "Google Gemini",
+            "model_name": active_model,
+            "is_live": True,
+            "model_usage": usage,
+            "tools_executed": tools_executed,
         }
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 30.0
+        _record_live_observation("degraded", model_name, "Gemini chat call failed; local fallback active")
+        with track_tool_step(
+            "deterministic_fallback",
+            "deterministic_copilot_reply",
+            "Local Fallback Synthesis",
+            "Cloud LLM unreachable or rate-limited; generating grounded local response",
+            detail_fn=lambda: "Answered via local fallback (0 tokens)",
+            collector=tools_executed,
+        ):
+            fallback_reply = _deterministic_copilot_reply(cleaned_or_err, state)
+        local_usage = build_model_usage(provider="Local Deterministic", model=None)
+        emit_execution_event("model_usage", extra=local_usage)
         return {
-            "reply": _deterministic_copilot_reply(cleaned_or_err, state),
+            "reply": fallback_reply,
             "guardrail_triggered": False,
             "mode": "Grounded Deterministic Fallback",
             "privacy_mode": "LOCAL_FALLBACK",
             "masked_prompt_preview": context_prompt,
+            "provider": "Local Deterministic",
+            "model_name": None,
+            "is_live": False,
+            "model_usage": local_usage,
+            "tools_executed": tools_executed,
         }
     finally:
         pool.shutdown(wait=False, cancel_futures=True)

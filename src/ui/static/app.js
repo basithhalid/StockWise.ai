@@ -15,6 +15,328 @@ let customInventoryNeedsSync = false;
 let hasSyncedCustomInventory = false;
 let customSalesNeedsSync = false;
 let hasSyncedCustomSales = false;
+let currentModelHealth = {
+  provider: "Google Gemini",
+  model: "—",
+  status: "unknown",
+  connection_status: "Not checked yet",
+  last_checked: null,
+  last_successful_check: null,
+};
+let lastTokenUsage = null;
+const sessionTokenLog = [];
+let currentExecutionRecord = null;
+let execPanelCollapsed = false;
+let execTimerInterval = null;
+const expandedExecSteps = new Set();
+
+const PIPELINE_STEPS_TEMPLATE = [
+  { step_id: "inventory_analysis", title: "Analyzing inventory", tool_name: "calculate_inventory_deficits", description: "Scanning current SKU stock levels, safety thresholds, expiry risk, and margins" },
+  { step_id: "sales_history_retrieval", title: "Retrieving sales history", tool_name: "load_sales_records", description: "Preparing historical daily sales records for velocity analysis" },
+  { step_id: "demand_forecasting", title: "Calculating demand forecasts", tool_name: "analyze_demand_trends", description: "Computing 7-day and 30-day demand trends and spike anomalies" },
+  { step_id: "supplier_availability", title: "Checking supplier availability", tool_name: "compare_suppliers_for_skus", description: "Querying vendor quotes, stock availability, and delivery policies" },
+  { step_id: "moq_evaluation", title: "Evaluating minimum order quantities (MOQ)", tool_name: "evaluate_supplier_moqs", description: "Checking semi-continuous MOQ floors and lead times per SKU" },
+  { step_id: "budget_constraints", title: "Checking budget constraints", tool_name: "apply_rules_and_calibration", description: "Loading standing merchant rules, demand calibration, and LKR budget bounds" },
+  { step_id: "allocation_optimization", title: "Optimizing product allocation", tool_name: "optimize_purchasing_plan", description: "Solving MILP knapsack allocation within budget and MOQ constraints" },
+  { step_id: "shopping_list_generation", title: "Generating the shopping list", tool_name: "generate_purchase_order_document", description: "Synthesizing supplier trade-off rationale and draft purchase order" },
+  { step_id: "recommendation_validation", title: "Validating the final recommendations", tool_name: "audit_purchase_order", description: "Running deterministic PO self-audit for budget, expiry, and confidence checks" },
+];
+
+function toggleTheme() {
+  const root = document.documentElement;
+  const isDark = root.classList.toggle("dark");
+  try {
+    localStorage.setItem("stockwise_theme", isDark ? "dark" : "light");
+  } catch (e) {}
+  const icon = document.getElementById("theme-toggle-icon");
+  if (icon) icon.setAttribute("data-lucide", isDark ? "sun" : "moon");
+  refreshIcons();
+}
+
+function initTheme() {
+  try {
+    if (localStorage.getItem("stockwise_theme") === "dark") {
+      document.documentElement.classList.add("dark");
+      const icon = document.getElementById("theme-toggle-icon");
+      if (icon) icon.setAttribute("data-lucide", "sun");
+    }
+  } catch (e) {}
+}
+
+function fmtTimestampShort(iso) {
+  if (!iso) return "—";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch (e) {
+    return String(iso);
+  }
+}
+
+async function readSSEStream(response, onEvent) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    for (const chunk of text.split(/\r?\n\r?\n/)) {
+      const dataLines = chunk.split(/\r?\n/).filter((l) => l.startsWith("data:"));
+      if (!dataLines.length) continue;
+      const jsonStr = dataLines.map((l) => l.slice(5).trim()).join("\n");
+      if (jsonStr) onEvent(JSON.parse(jsonStr));
+    }
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() || "";
+    for (const frame of frames) {
+      const dataLines = frame.split(/\r?\n/).filter((l) => l.startsWith("data:"));
+      if (!dataLines.length) continue;
+      const jsonStr = dataLines.map((l) => l.slice(5).trim()).join("\n");
+      if (!jsonStr) continue;
+      try {
+        onEvent(JSON.parse(jsonStr));
+      } catch (err) {
+        console.error("Failed to parse SSE event:", err);
+      }
+    }
+  }
+  if (buffer.trim()) {
+    const dataLines = buffer.split(/\r?\n/).filter((l) => l.startsWith("data:"));
+    if (dataLines.length) {
+      const jsonStr = dataLines.map((l) => l.slice(5).trim()).join("\n");
+      if (jsonStr) onEvent(JSON.parse(jsonStr));
+    }
+  }
+}
+
+function renderModelTransparencyUI() {
+  const dot = document.getElementById("chat-model-dot");
+  const label = document.getElementById("chat-model-label");
+  const pill = document.getElementById("popover-model-status-pill");
+  const provEl = document.getElementById("popover-model-provider");
+  const nameEl = document.getElementById("popover-model-name");
+  const connEl = document.getElementById("popover-model-connection");
+  const checkedEl = document.getElementById("popover-model-checked");
+  const lastOkEl = document.getElementById("popover-model-last-ok");
+
+  const status = String(currentModelHealth.status || "unknown").toLowerCase();
+  const dotClass =
+    status === "online"
+      ? "w-2 h-2 rounded-full bg-emerald-500"
+      : status === "degraded"
+      ? "w-2 h-2 rounded-full bg-amber-500"
+      : status === "offline"
+      ? "w-2 h-2 rounded-full bg-rose-500"
+      : "w-2 h-2 rounded-full bg-slate-400";
+  const pillStyle =
+    status === "online"
+      ? "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 text-emerald-800"
+      : status === "degraded"
+      ? "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-100 text-amber-800"
+      : status === "offline"
+      ? "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-100 text-rose-800"
+      : "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-700";
+
+  const statusText = status.charAt(0).toUpperCase() + status.slice(1);
+  const modelDisplay = currentModelHealth.model || currentModelHealth.configured_model || "Unknown";
+
+  if (dot) dot.className = dotClass;
+  if (label) label.innerText = `${modelDisplay} · ${statusText}`;
+  if (pill) {
+    pill.className = pillStyle;
+    pill.innerText = statusText;
+  }
+  if (provEl) provEl.innerText = currentModelHealth.provider || "—";
+  if (nameEl) nameEl.innerText = modelDisplay;
+  if (connEl) connEl.innerText = currentModelHealth.connection_status || "—";
+  if (checkedEl) checkedEl.innerText = fmtTimestampShort(currentModelHealth.last_checked);
+  if (lastOkEl) lastOkEl.innerText = fmtTimestampShort(currentModelHealth.last_successful_check);
+}
+
+async function fetchModelHealth(force = false) {
+  try {
+    const res = await fetch(`/api/model-health?force=${force ? "true" : "false"}`);
+    if (!res.ok) throw new Error("Health check failed");
+    currentModelHealth = await res.json();
+  } catch (err) {
+    currentModelHealth = {
+      provider: "Google Gemini",
+      model: currentModelHealth.model || "Unknown",
+      status: "offline",
+      connection_status: `Health endpoint unreachable (${err.message})`,
+      last_checked: new Date().toISOString(),
+      last_successful_check: currentModelHealth.last_successful_check || null,
+    };
+  }
+  renderModelTransparencyUI();
+}
+
+function toggleModelPopover(forceState) {
+  const pop = document.getElementById("model-info-popover");
+  if (!pop) return;
+  if (typeof forceState === "boolean") {
+    pop.classList.toggle("hidden", !forceState);
+  } else {
+    pop.classList.toggle("hidden");
+  }
+}
+
+function recordModelUsage(usage, sourceLabel) {
+  if (!usage || typeof usage !== "object") return;
+  lastTokenUsage = usage;
+  sessionTokenLog.push({
+    timestamp: new Date().toISOString(),
+    source: sourceLabel || "chat",
+    provider: usage.provider || "—",
+    model: usage.model || "local",
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    total_tokens: usage.total_tokens,
+    estimated_cost: usage.estimated_cost,
+    usage_available: Boolean(usage.usage_available),
+  });
+  updateTokenBadgeUI();
+  renderTokenSheet();
+}
+
+function updateTokenBadgeUI() {
+  const el = document.getElementById("chat-token-label");
+  if (!el) return;
+  if (!lastTokenUsage) {
+    el.innerText = "Tokens: —";
+    return;
+  }
+  if (!lastTokenUsage.usage_available) {
+    el.innerText = "Tokens: Usage unavailable";
+    return;
+  }
+  const inp = Number(lastTokenUsage.input_tokens).toLocaleString();
+  const out = Number(lastTokenUsage.output_tokens).toLocaleString();
+  const tot = Number(lastTokenUsage.total_tokens).toLocaleString();
+  el.innerText = `In ${inp} · Out ${out} · Total ${tot}`;
+}
+
+function openTokenSheet() {
+  renderTokenSheet();
+  const bd = document.getElementById("token-sheet-backdrop");
+  if (bd) bd.classList.remove("hidden");
+}
+
+function closeTokenSheet() {
+  const bd = document.getElementById("token-sheet-backdrop");
+  if (bd) bd.classList.add("hidden");
+}
+
+function renderTokenSheet() {
+  const container = document.getElementById("token-sheet-content");
+  if (!container) return;
+  const availableEntries = sessionTokenLog.filter((e) => e.usage_available);
+  const cumIn = availableEntries.reduce((a, e) => a + Number(e.input_tokens || 0), 0);
+  const cumOut = availableEntries.reduce((a, e) => a + Number(e.output_tokens || 0), 0);
+  const cumTot = availableEntries.reduce((a, e) => a + Number(e.total_tokens || 0), 0);
+  const costEntries = availableEntries.filter((e) => e.estimated_cost !== null && e.estimated_cost !== undefined);
+  const cumCost = costEntries.length
+    ? `$${costEntries.reduce((a, e) => a + Number(e.estimated_cost || 0), 0).toFixed(6)}`
+    : "Pricing not configured";
+
+  const lastHtml = !lastTokenUsage
+    ? `<div class="p-3 rounded-lg border border-slate-200 bg-slate-50 text-slate-500">No model request executed yet in this session.</div>`
+    : !lastTokenUsage.usage_available
+    ? `<div class="p-3 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 space-y-1">
+         <div class="font-semibold text-slate-900">Last Request: Usage unavailable</div>
+         <div class="text-[11px] text-slate-500">Provider (${escapedUserText(lastTokenUsage.provider || "Local")}) did not return token counts (offline, local action, or metadata omitted).</div>
+       </div>`
+    : `<div class="grid grid-cols-3 gap-2">
+         <div class="p-3 rounded-lg border border-slate-200 bg-slate-50">
+           <div class="text-[11px] text-slate-500">Input Tokens</div>
+           <div class="text-base font-bold text-slate-900">${Number(lastTokenUsage.input_tokens).toLocaleString()}</div>
+         </div>
+         <div class="p-3 rounded-lg border border-slate-200 bg-slate-50">
+           <div class="text-[11px] text-slate-500">Output Tokens</div>
+           <div class="text-base font-bold text-slate-900">${Number(lastTokenUsage.output_tokens).toLocaleString()}</div>
+         </div>
+         <div class="p-3 rounded-lg border border-slate-200 bg-slate-50">
+           <div class="text-[11px] text-slate-500">Total Tokens</div>
+           <div class="text-base font-bold text-blue-600">${Number(lastTokenUsage.total_tokens).toLocaleString()}</div>
+         </div>
+       </div>`;
+
+  const rowsHtml = sessionTokenLog.length === 0
+    ? `<tr><td colspan="6" class="py-4 text-center text-slate-400">No requests logged yet.</td></tr>`
+    : sessionTokenLog
+        .slice()
+        .reverse()
+        .map((entry) => {
+          const tokIn = entry.usage_available ? Number(entry.input_tokens).toLocaleString() : "—";
+          const tokOut = entry.usage_available ? Number(entry.output_tokens).toLocaleString() : "—";
+          const tokTot = entry.usage_available ? Number(entry.total_tokens).toLocaleString() : "Usage unavailable";
+          const costStr =
+            entry.estimated_cost !== null && entry.estimated_cost !== undefined
+              ? `$${Number(entry.estimated_cost).toFixed(6)}`
+              : "—";
+          return `
+            <tr class="border-t border-slate-100">
+              <td class="py-2 pr-2 font-mono text-[11px] text-slate-500">${escapedUserText(fmtTimestampShort(entry.timestamp))}</td>
+              <td class="py-2 px-2 font-medium text-slate-800">${escapedUserText(entry.model || "local")}</td>
+              <td class="py-2 px-2 text-right">${tokIn}</td>
+              <td class="py-2 px-2 text-right">${tokOut}</td>
+              <td class="py-2 px-2 text-right font-semibold">${escapedUserText(tokTot)}</td>
+              <td class="py-2 pl-2 text-right text-slate-500">${escapedUserText(costStr)}</td>
+            </tr>`;
+        })
+        .join("");
+
+  container.innerHTML = `
+    <div class="space-y-2">
+      <div class="font-semibold text-slate-900">Latest Request Breakdown</div>
+      ${lastHtml}
+    </div>
+    <div class="space-y-2 pt-2 border-t border-slate-200">
+      <div class="font-semibold text-slate-900">Cumulative Session Usage (${availableEntries.length} metered request${availableEntries.length === 1 ? "" : "s"})</div>
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div class="p-2.5 rounded-lg border border-slate-200">
+          <div class="text-[11px] text-slate-500">Session Input</div>
+          <div class="font-bold text-slate-900">${availableEntries.length ? cumIn.toLocaleString() : "Usage unavailable"}</div>
+        </div>
+        <div class="p-2.5 rounded-lg border border-slate-200">
+          <div class="text-[11px] text-slate-500">Session Output</div>
+          <div class="font-bold text-slate-900">${availableEntries.length ? cumOut.toLocaleString() : "Usage unavailable"}</div>
+        </div>
+        <div class="p-2.5 rounded-lg border border-slate-200">
+          <div class="text-[11px] text-slate-500">Session Total</div>
+          <div class="font-bold text-blue-600">${availableEntries.length ? cumTot.toLocaleString() : "Usage unavailable"}</div>
+        </div>
+        <div class="p-2.5 rounded-lg border border-slate-200">
+          <div class="text-[11px] text-slate-500">Estimated Cost</div>
+          <div class="font-bold text-slate-800">${escapedUserText(cumCost)}</div>
+        </div>
+      </div>
+    </div>
+    <div class="space-y-2 pt-2 border-t border-slate-200">
+      <div class="font-semibold text-slate-900">Per-Request History</div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-[11px]">
+          <thead>
+            <tr class="text-slate-500 border-b border-slate-200">
+              <th class="py-1.5 pr-2">Time</th>
+              <th class="py-1.5 px-2">Model</th>
+              <th class="py-1.5 px-2 text-right">In</th>
+              <th class="py-1.5 px-2 text-right">Out</th>
+              <th class="py-1.5 px-2 text-right">Total</th>
+              <th class="py-1.5 pl-2 text-right">Cost</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
 
 function isStrictOfflineMode() {
   const el = document.getElementById("input-strict-offline");
@@ -121,11 +443,23 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+  initTheme();
   refreshIcons();
   updatePrivacyPill();
+  renderModelTransparencyUI();
+  updateTokenBadgeUI();
+  fetchModelHealth(false);
   toggleUploaders();
   loadOrderHistory();
   loadMerchantRules();
+
+  document.addEventListener("click", (ev) => {
+    const pop = document.getElementById("model-info-popover");
+    const badge = document.getElementById("chat-model-badge");
+    if (pop && !pop.classList.contains("hidden") && !pop.contains(ev.target) && badge && !badge.contains(ev.target)) {
+      pop.classList.add("hidden");
+    }
+  });
 });
 
 function setBudget(val) {
@@ -157,6 +491,9 @@ function switchTab(tabId) {
     activeBtn.classList.remove("text-slate-600", "font-semibold");
     activeBtn.classList.add("bg-blue-600", "text-white", "font-bold");
   }
+  if (tabId === "tab-chat") {
+    fetchModelHealth(false);
+  }
 }
 
 function hideGuardrailBanner() {
@@ -184,12 +521,289 @@ function updateOrderStatusHeader(isApproved) {
   }
 }
 
+function initExecutionMonitor() {
+  if (execTimerInterval) {
+    clearInterval(execTimerInterval);
+    execTimerInterval = null;
+  }
+  expandedExecSteps.clear();
+  execPanelCollapsed = false;
+  currentExecutionRecord = {
+    execution_id: null,
+    status: "running",
+    startedAtMs: performance.now(),
+    elapsedMs: 0,
+    summary: null,
+    error: null,
+    steps: PIPELINE_STEPS_TEMPLATE.map((s) => ({
+      ...s,
+      status: "pending",
+      duration_ms: null,
+      timestamp: null,
+      detail: null,
+    })),
+  };
+
+  const panel = document.getElementById("execution-monitor-panel");
+  if (panel) panel.classList.remove("hidden");
+  const errEl = document.getElementById("exec-error-alert");
+  if (errEl) errEl.classList.add("hidden");
+  const bodyEl = document.getElementById("exec-timeline-body");
+  if (bodyEl) bodyEl.classList.remove("hidden");
+  const toggleBtn = document.getElementById("btn-toggle-exec-panel");
+  if (toggleBtn) toggleBtn.innerText = "Collapse";
+  const summaryEl = document.getElementById("exec-final-summary");
+  if (summaryEl) {
+    summaryEl.classList.add("hidden");
+    summaryEl.innerHTML = "";
+  }
+
+  execTimerInterval = setInterval(() => {
+    if (!currentExecutionRecord || currentExecutionRecord.status !== "running") return;
+    currentExecutionRecord.elapsedMs = performance.now() - currentExecutionRecord.startedAtMs;
+    const durEl = document.getElementById("exec-duration-label");
+    if (durEl) {
+      const span = durEl.querySelector("span");
+      if (span) span.innerText = `${(currentExecutionRecord.elapsedMs / 1000).toFixed(2)}s`;
+    }
+  }, 100);
+
+  renderExecutionMonitor();
+}
+
+function toggleExecutionPanel() {
+  execPanelCollapsed = !execPanelCollapsed;
+  const bodyEl = document.getElementById("exec-timeline-body");
+  const btn = document.getElementById("btn-toggle-exec-panel");
+  if (bodyEl) bodyEl.classList.toggle("hidden", execPanelCollapsed);
+  if (btn) btn.innerText = execPanelCollapsed ? "Expand" : "Collapse";
+}
+
+function toggleExecStepDetail(stepId) {
+  if (expandedExecSteps.has(stepId)) {
+    expandedExecSteps.delete(stepId);
+  } else {
+    expandedExecSteps.add(stepId);
+  }
+  renderExecutionMonitor();
+}
+
+function openExecutionSheet() {
+  renderExecutionSheet();
+  const bd = document.getElementById("execution-sheet-backdrop");
+  if (bd) bd.classList.remove("hidden");
+}
+
+function closeExecutionSheet() {
+  const bd = document.getElementById("execution-sheet-backdrop");
+  if (bd) bd.classList.add("hidden");
+}
+
+function renderExecutionSheet() {
+  const idEl = document.getElementById("exec-sheet-id");
+  const bodyEl = document.getElementById("exec-sheet-content");
+  if (!bodyEl) return;
+  if (!currentExecutionRecord) {
+    if (idEl) idEl.innerText = "No execution recorded yet";
+    bodyEl.innerHTML = `<p class="text-slate-500">Run "Create My Shopping Plan" to inspect step timings and metrics.</p>`;
+    return;
+  }
+  if (idEl) {
+    idEl.innerText = `${currentExecutionRecord.execution_id || "pending"} · ${currentExecutionRecord.status.toUpperCase()} · ${(currentExecutionRecord.elapsedMs / 1000).toFixed(2)}s`;
+  }
+  bodyEl.innerHTML = currentExecutionRecord.steps
+    .map((s, idx) => `
+      <div class="p-3 rounded-lg border border-slate-200 space-y-1">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-semibold text-slate-900">${idx + 1}. ${escapedUserText(s.title)}</span>
+          <span class="px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${
+            s.status === "completed" ? "bg-emerald-100 text-emerald-800" :
+            s.status === "running" ? "bg-blue-100 text-blue-800" :
+            s.status === "failed" ? "bg-rose-100 text-rose-800" :
+            s.status === "skipped" ? "bg-slate-200 text-slate-700" :
+            "bg-slate-100 text-slate-500"
+          }">${escapedUserText(s.status)}</span>
+        </div>
+        <div class="text-[11px] text-slate-500 font-mono">${escapedUserText(s.tool_name)} · ${s.duration_ms !== null ? `${Number(s.duration_ms).toFixed(1)} ms` : "—"} · ${escapedUserText(fmtTimestampShort(s.timestamp))}</div>
+        <div class="text-[11px] text-slate-600">${escapedUserText(s.detail || s.description)}</div>
+      </div>
+    `)
+    .join("");
+}
+
+function handlePipelineExecutionEvent(ev) {
+  if (!currentExecutionRecord || !ev || typeof ev !== "object") return;
+  if (ev.execution_id) currentExecutionRecord.execution_id = ev.execution_id;
+
+  if (ev.event_type === "model_usage") {
+    recordModelUsage(ev, "shopping_plan");
+    return;
+  }
+  if (ev.event_type === "execution_summary") {
+    currentExecutionRecord.summary = ev;
+    renderExecutionMonitor();
+    return;
+  }
+  if (ev.event_type === "error") {
+    currentExecutionRecord.status = "failed";
+    currentExecutionRecord.error = ev.error_message || "Execution failed.";
+    finishExecutionTimer();
+    const errBox = document.getElementById("exec-error-alert");
+    const errMsg = document.getElementById("exec-error-alert-msg");
+    if (errBox && errMsg) {
+      errMsg.innerText = currentExecutionRecord.error;
+      errBox.classList.remove("hidden");
+    }
+    renderExecutionMonitor();
+    return;
+  }
+
+  const target = currentExecutionRecord.steps.find((s) => s.step_id === ev.step_id);
+  if (target) {
+    if (ev.status) target.status = ev.status;
+    if (ev.timestamp) target.timestamp = ev.timestamp;
+    if (ev.duration_ms !== undefined && ev.duration_ms !== null) target.duration_ms = ev.duration_ms;
+    if (ev.detail) target.detail = ev.detail;
+    if (ev.tool_name) target.tool_name = ev.tool_name;
+    if (ev.status === "failed") {
+      currentExecutionRecord.status = "failed";
+      currentExecutionRecord.error = ev.detail || "Step failed.";
+    }
+  }
+  renderExecutionMonitor();
+}
+
+function finishExecutionTimer(finalStatus = "completed") {
+  if (execTimerInterval) {
+    clearInterval(execTimerInterval);
+    execTimerInterval = null;
+  }
+  if (currentExecutionRecord) {
+    currentExecutionRecord.elapsedMs = performance.now() - currentExecutionRecord.startedAtMs;
+    if (currentExecutionRecord.status === "running") {
+      currentExecutionRecord.status = finalStatus;
+    }
+  }
+}
+
+function renderExecutionMonitor() {
+  if (!currentExecutionRecord) return;
+  const steps = currentExecutionRecord.steps;
+  const doneCount = steps.filter((s) => s.status === "completed" || s.status === "skipped").length;
+  const pct = Math.round((doneCount / steps.length) * 100);
+
+  const badge = document.getElementById("exec-status-badge");
+  if (badge) {
+    const st = currentExecutionRecord.status;
+    badge.className =
+      st === "completed"
+        ? "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-100 text-emerald-800 border border-emerald-200"
+        : st === "failed"
+        ? "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-rose-100 text-rose-800 border border-rose-200"
+        : "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-blue-100 text-blue-800 border border-blue-200";
+    badge.innerText = st === "completed" ? "Completed" : st === "failed" ? "Failed" : "Running";
+  }
+  const progText = document.getElementById("exec-progress-text");
+  if (progText) progText.innerText = `${doneCount}/${steps.length} steps`;
+  const progBar = document.getElementById("exec-progress-bar");
+  if (progBar) {
+    progBar.style.width = `${pct}%`;
+    progBar.className =
+      currentExecutionRecord.status === "failed"
+        ? "h-full bg-rose-600 transition-all duration-300"
+        : currentExecutionRecord.status === "completed"
+        ? "h-full bg-emerald-600 transition-all duration-300"
+        : "h-full bg-blue-600 transition-all duration-300";
+  }
+  const durEl = document.getElementById("exec-duration-label");
+  if (durEl) {
+    const span = durEl.querySelector("span");
+    if (span) span.innerText = `${(currentExecutionRecord.elapsedMs / 1000).toFixed(2)}s`;
+  }
+
+  const listEl = document.getElementById("exec-timeline-list");
+  if (listEl) {
+    listEl.innerHTML = steps
+      .map((s, idx) => {
+        const isLast = idx === steps.length - 1;
+        const isExpanded = expandedExecSteps.has(s.step_id);
+        const iconHtml =
+          s.status === "completed"
+            ? `<i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-600"></i>`
+            : s.status === "running"
+            ? `<span class="inline-block w-3.5 h-3.5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></span>`
+            : s.status === "failed"
+            ? `<i data-lucide="alert-circle" class="w-4 h-4 text-rose-600"></i>`
+            : `<i data-lucide="clock" class="w-3.5 h-3.5 text-slate-400"></i>`;
+        const rowTone = s.status === "pending" ? "opacity-60" : "";
+        const durLabel = s.duration_ms !== null ? `${Number(s.duration_ms).toFixed(1)} ms` : s.status === "running" ? "running..." : s.status === "skipped" ? "skipped" : "pending";
+        const detailHtml = isExpanded
+          ? `<div class="mt-1.5 px-2.5 py-2 rounded-md bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-0.5">
+               <div><span class="font-semibold">Tool:</span> <code class="font-mono">${escapedUserText(s.tool_name)}</code></div>
+               <div><span class="font-semibold">Timestamp:</span> <span class="font-mono">${escapedUserText(s.timestamp || "—")}</span></div>
+               <div><span class="font-semibold">Result:</span> ${escapedUserText(s.detail || s.description)}</div>
+             </div>`
+          : "";
+        return `
+          <div class="relative flex items-start gap-3 ${rowTone}">
+            ${isLast ? "" : '<span class="absolute left-[11px] top-6 bottom-[-8px] w-px bg-slate-200"></span>'}
+            <div class="w-6 h-6 rounded-full bg-white border border-slate-200 flex items-center justify-center shrink-0 z-10 mt-0.5">
+              ${iconHtml}
+            </div>
+            <div class="flex-1 min-w-0">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <button type="button" onclick="toggleExecStepDetail('${escapedUserText(s.step_id)}')" class="text-left text-xs font-medium text-slate-900 hover:text-blue-600 transition">
+                  ${escapedUserText(s.title)}
+                </button>
+                <div class="flex items-center gap-2 text-[11px]">
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-600">${escapedUserText(s.tool_name)}</span>
+                  <span class="font-mono text-slate-500 tabular-nums">${escapedUserText(durLabel)}</span>
+                </div>
+              </div>
+              <p class="text-[11px] text-slate-500 truncate">${escapedUserText(s.detail || s.description)}</p>
+              ${detailHtml}
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  const summaryEl = document.getElementById("exec-final-summary");
+  if (summaryEl && currentExecutionRecord.summary) {
+    const sm = currentExecutionRecord.summary;
+    summaryEl.classList.remove("hidden");
+    summaryEl.innerHTML = `
+      <div class="py-1">
+        <div class="text-[11px] text-slate-500">Products Analyzed</div>
+        <div class="font-bold text-slate-900">${Number(sm.products_analyzed || 0)}</div>
+      </div>
+      <div class="py-1">
+        <div class="text-[11px] text-slate-500">Recommended</div>
+        <div class="font-bold text-slate-900">${Number(sm.products_recommended || 0)}</div>
+      </div>
+      <div class="py-1">
+        <div class="text-[11px] text-slate-500">Budget Utilization</div>
+        <div class="font-bold text-slate-900">${Number(sm.budget_utilization_pct || 0).toFixed(1)}%</div>
+      </div>
+      <div class="py-1">
+        <div class="text-[11px] text-slate-500">Estimated Cost</div>
+        <div class="font-bold text-emerald-700">LKR ${fmtLKR(sm.total_estimated_cost || 0)}</div>
+      </div>
+      <div class="py-1">
+        <div class="text-[11px] text-slate-500">Validation</div>
+        <div class="font-bold text-slate-900">${escapedUserText(sm.validation_status || "UNKNOWN")}</div>
+      </div>`;
+  }
+  refreshIcons();
+}
+
 async function runAnalysis() {
   hideGuardrailBanner();
   const btn = document.getElementById("btn-run");
   const origHtml = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="animate-spin inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full"></span><span>Checking Shop Stock...</span>`;
+  btn.innerHTML = `<span class="animate-spin inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full"></span><span>Running AI Pipeline...</span>`;
+  initExecutionMonitor();
 
   try {
     const budget = parseFloat(document.getElementById("input-budget").value || "30000");
@@ -219,19 +833,39 @@ async function runAnalysis() {
       }
     }
 
-    const res = await fetch("/api/analyze", {
+    const res = await fetch("/api/analyze/stream", {
       method: "POST",
       body: formData,
     });
-    const data = await res.json();
 
-    if (!res.ok || data.guardrail_triggered) {
-      showGuardrailBanner(
-        "Please Check Your Budget",
-        data.error_message || data.detail || "Please enter a budget between LKR 1,000 and LKR 1,000,000."
-      );
+    if (!res.ok) {
+      let data = {};
+      try { data = await res.json(); } catch (e) {}
+      finishExecutionTimer("failed");
+      const msg = data.error_message || data.detail || "Please enter a budget between LKR 1,000 and LKR 1,000,000.";
+      handlePipelineExecutionEvent({ event_type: "error", error_message: msg });
+      showGuardrailBanner("Please Check Your Budget", msg);
       return;
     }
+
+    let finalPayload = null;
+    await readSSEStream(res, (ev) => {
+      if (ev.event_type === "final_result") {
+        finalPayload = ev.payload;
+      } else {
+        handlePipelineExecutionEvent(ev);
+      }
+    });
+
+    if (!finalPayload) {
+      finishExecutionTimer("failed");
+      handlePipelineExecutionEvent({ event_type: "error", error_message: "Execution stream closed before final result arrived." });
+      showGuardrailBanner("Incomplete Execution", "The agent stream closed unexpectedly. Please retry.");
+      return;
+    }
+
+    finishExecutionTimer("completed");
+    renderExecutionMonitor();
 
     if (uploadedCustomInventoryThisRun) {
       customInventoryNeedsSync = false;
@@ -246,12 +880,14 @@ async function runAnalysis() {
       hasSyncedCustomSales = false;
     }
 
-    currentState = data.state;
-    currentExpiryPromo = data.expiry_promo_whatsapp || "";
+    currentState = finalPayload.state;
+    currentExpiryPromo = finalPayload.expiry_promo_whatsapp || "";
     updatePrivacyPill();
     renderDashboard(currentState);
     loadOrderHistory();
   } catch (err) {
+    finishExecutionTimer("failed");
+    handlePipelineExecutionEvent({ event_type: "error", error_message: err.message });
     showGuardrailBanner("Something went wrong", err.message);
   } finally {
     btn.disabled = false;
@@ -956,9 +1592,67 @@ function renderCsvExportCard(csvExport) {
     </div>`;
 }
 
-function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null) {
+function renderChatExecutionSection(steps, isRunning, isExpanded, modelMeta) {
+  if (!steps || steps.length === 0) return "";
+  const totalMs = steps.reduce((acc, s) => acc + Number(s.duration_ms || 0), 0);
+  const statusGlyph = (st) => {
+    if (st === "completed") return `<i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-emerald-600 shrink-0"></i>`;
+    if (st === "running") return `<span class="inline-block w-3 h-3 border-2 border-blue-600 border-t-transparent rounded-full animate-spin shrink-0"></span>`;
+    if (st === "failed" || st === "blocked") return `<i data-lucide="alert-circle" class="w-3.5 h-3.5 text-rose-600 shrink-0"></i>`;
+    return `<i data-lucide="clock" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>`;
+  };
+  const headerLabel = isRunning
+    ? `AI Execution (${steps.filter((s) => s.status === "completed").length}/${steps.length} steps)`
+    : `AI Execution · ${steps.length} tool${steps.length === 1 ? "" : "s"} · ${totalMs.toFixed(0)} ms`;
+
+  const listHtml = isExpanded
+    ? `<div class="mt-2 pt-2 border-t border-slate-200 space-y-1.5">
+         ${steps
+           .map(
+             (s) => `
+             <div class="flex items-start justify-between gap-2 text-[11px]">
+               <div class="flex items-start gap-1.5 min-w-0">
+                 <div class="mt-0.5">${statusGlyph(s.status)}</div>
+                 <div class="min-w-0">
+                   <div class="font-medium text-slate-800">${escapedUserText(s.title || s.tool_name)} <code class="font-mono text-[10px] text-slate-500">(${escapedUserText(s.tool_name)})</code></div>
+                   <div class="text-slate-500 truncate">${escapedUserText(s.detail || s.description || "")}</div>
+                 </div>
+               </div>
+               <span class="font-mono text-[10px] text-slate-500 shrink-0 tabular-nums">${s.duration_ms !== null && s.duration_ms !== undefined ? `${Number(s.duration_ms).toFixed(1)} ms` : s.status}</span>
+             </div>`
+           )
+           .join("")}
+       </div>`
+    : "";
+
+  const metaFooter = modelMeta
+    ? `<div class="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+         <span>${escapedUserText(modelMeta.provider || "Local")} · <code class="font-mono">${escapedUserText(modelMeta.model || "deterministic")}</code> · ${modelMeta.isLive ? '<strong class="text-emerald-700">LIVE</strong>' : '<strong class="text-slate-600">OFFLINE</strong>'}</span>
+         <span class="tabular-nums">${
+           modelMeta.usage && modelMeta.usage.usage_available
+             ? `In ${Number(modelMeta.usage.input_tokens).toLocaleString()} · Out ${Number(modelMeta.usage.output_tokens).toLocaleString()} · Total ${Number(modelMeta.usage.total_tokens).toLocaleString()}`
+             : "Usage unavailable"
+         }</span>
+       </div>`
+    : "";
+
+  return `
+    <div class="mb-2.5 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2">
+      <button type="button" data-chat-exec-toggle="true" class="w-full flex items-center justify-between gap-2 text-left text-[11px] font-semibold text-slate-700 hover:text-slate-900">
+        <span class="inline-flex items-center gap-1.5">
+          <i data-lucide="activity" class="w-3.5 h-3.5 text-blue-600"></i>
+          <span>${escapedUserText(headerLabel)}</span>
+        </span>
+        <span class="text-[10px] font-medium text-blue-600">${isExpanded ? "Hide steps" : "Inspect tools"}</span>
+      </button>
+      ${listHtml}
+      ${metaFooter}
+    </div>`;
+}
+
+function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null, execData = null) {
   const container = document.getElementById("chat-messages");
-  if (!container) return;
+  if (!container) return null;
 
   const wrapper = document.createElement("div");
   let cardId = null;
@@ -979,12 +1673,16 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
       receiptCardHtml = renderPendingReceiptCard(cardId, pendingReceipt);
     }
     const csvExportHtml = csvExport ? renderCsvExportCard(csvExport) : "";
+    const execHtml = execData
+      ? renderChatExecutionSection(execData.steps, execData.isRunning, execData.isExpanded, execData.modelMeta)
+      : "";
     wrapper.className = "flex items-start gap-3";
     wrapper.innerHTML = `
       <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
         <i data-lucide="bot" class="w-4 h-4 text-white"></i>
       </div>
-      <div class="border ${borderClass} rounded-2xl rounded-tl-sm px-4 py-3 max-w-2xl leading-relaxed shadow-sm">
+      <div class="border ${borderClass} rounded-2xl rounded-tl-sm px-4 py-3 max-w-2xl leading-relaxed shadow-sm flex-1">
+        ${execHtml}
         <div>${formatChatMarkdown(text)}</div>
         ${receiptCardHtml}
         ${csvExportHtml}
@@ -996,8 +1694,28 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
     const cardEl = document.getElementById(cardId);
     wirePendingReceiptCard(cardEl, cardId, pendingReceipt);
   }
+  if (execData) {
+    const wireExecToggle = (hostRoot) => {
+      const toggleBtn = hostRoot && hostRoot.querySelector('[data-chat-exec-toggle="true"]');
+      if (!toggleBtn) return;
+      toggleBtn.addEventListener("click", () => {
+        execData.isExpanded = !execData.isExpanded;
+        const execHost = toggleBtn.closest("div.mb-2\\.5");
+        if (execHost) {
+          const fresh = document.createElement("div");
+          fresh.innerHTML = renderChatExecutionSection(execData.steps, execData.isRunning, execData.isExpanded, execData.modelMeta);
+          const nextEl = fresh.firstElementChild;
+          execHost.replaceWith(nextEl);
+          wireExecToggle(nextEl);
+          refreshIcons();
+        }
+      });
+    };
+    wireExecToggle(wrapper);
+  }
   container.scrollTop = container.scrollHeight;
   refreshIcons();
+  return wrapper;
 }
 
 function escapedUserText(t) {
@@ -1029,25 +1747,34 @@ async function submitChatMessage(message) {
   const btn = document.getElementById("btn-chat-send");
   if (btn) btn.disabled = true;
 
-  // Show temporary typing indicator bubble
-  const container = document.getElementById("chat-messages");
-  const loadingEl = document.createElement("div");
-  loadingEl.className = "flex items-start gap-3";
-  loadingEl.innerHTML = `
-    <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
-      <i data-lucide="bot" class="w-4 h-4 text-white"></i>
-    </div>
-    <div class="border bg-white border-slate-200 text-slate-500 rounded-2xl rounded-tl-sm px-4 py-3 text-xs italic shadow-sm">
-      Checking your shop records...
-    </div>`;
-  if (container) {
-    container.appendChild(loadingEl);
-    container.scrollTop = container.scrollHeight;
+  const liveExecState = {
+    steps: [],
+    isRunning: true,
+    isExpanded: true,
+    modelMeta: null,
+  };
+  const liveBubble = appendChatBubble("assistant", "Running agent tools...", false, null, null, liveExecState);
+
+  const rerenderLiveExec = () => {
+    if (!liveBubble) return;
+    const cardBox = liveBubble.querySelector(".border.rounded-2xl");
+    if (!cardBox) return;
+    const existingExec = cardBox.querySelector('[data-chat-exec-toggle="true"]')?.closest("div.mb-2\\.5");
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderChatExecutionSection(liveExecState.steps, liveExecState.isRunning, liveExecState.isExpanded, liveExecState.modelMeta);
+    const freshEl = tmp.firstElementChild;
+    if (existingExec && freshEl) {
+      existingExec.replaceWith(freshEl);
+    } else if (freshEl) {
+      cardBox.prepend(freshEl);
+    }
+    const container = document.getElementById("chat-messages");
+    if (container) container.scrollTop = container.scrollHeight;
     refreshIcons();
-  }
+  };
 
   try {
-    const res = await fetch("/api/chat", {
+    const res = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1057,24 +1784,106 @@ async function submitChatMessage(message) {
         strict_offline_mode: isStrictOfflineMode(),
       }),
     });
-    if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
-    const data = await res.json();
-    const reply = data.reply || "Unable to generate response.";
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    let finalData = null;
+    await readSSEStream(res, (ev) => {
+      if (ev.event_type === "final_result") {
+        finalData = ev.payload;
+        return;
+      }
+      if (ev.event_type === "error") {
+        throw new Error(ev.error_message || "Chat execution failed.");
+      }
+      if (ev.event_type === "tool_started" || ev.event_type === "tool_completed" || ev.event_type === "tool_failed" || ev.event_type === "tool_skipped") {
+        let step = liveExecState.steps.find((s) => s.step_id === ev.step_id);
+        if (!step) {
+          step = {
+            step_id: ev.step_id,
+            tool_name: ev.tool_name,
+            title: ev.title,
+            description: ev.description,
+            status: ev.status || "running",
+            duration_ms: ev.duration_ms ?? null,
+            detail: ev.detail || null,
+          };
+          liveExecState.steps.push(step);
+        } else {
+          step.status = ev.status || step.status;
+          if (ev.duration_ms !== undefined && ev.duration_ms !== null) step.duration_ms = ev.duration_ms;
+          if (ev.detail) step.detail = ev.detail;
+        }
+        rerenderLiveExec();
+      }
+    });
+
+    if (liveBubble && liveBubble.parentNode) liveBubble.parentNode.removeChild(liveBubble);
+    if (!finalData) {
+      throw new Error("Stream ended before response arrived.");
+    }
+
+    const reply = finalData.reply || "Unable to generate response.";
+    const modelUsage = finalData.model_usage || null;
+    if (modelUsage) {
+      recordModelUsage(modelUsage, "chat");
+    }
+    if (finalData.is_live && finalData.model_name) {
+      currentModelHealth = {
+        ...currentModelHealth,
+        provider: finalData.provider || "Google Gemini",
+        model: finalData.model_name,
+        status:
+          currentModelHealth.configured_model && finalData.model_name !== currentModelHealth.configured_model
+            ? "degraded"
+            : "online",
+        connection_status: `Verified on latest chat (${finalData.model_name})`,
+        last_checked: new Date().toISOString(),
+        last_successful_check: new Date().toISOString(),
+      };
+      renderModelTransparencyUI();
+    } else if (finalData.privacy_mode === "LOCAL_FALLBACK") {
+      currentModelHealth = {
+        ...currentModelHealth,
+        status: "degraded",
+        connection_status: "Cloud LLM fallback triggered; deterministic reply used",
+        last_checked: new Date().toISOString(),
+      };
+      renderModelTransparencyUI();
+    }
+
+    const collapsedExecData = {
+      steps: Array.isArray(finalData.tools_executed) && finalData.tools_executed.length
+        ? finalData.tools_executed
+        : liveExecState.steps,
+      isRunning: false,
+      isExpanded: false,
+      modelMeta: {
+        provider: finalData.provider || (finalData.is_live ? "Google Gemini" : "Local Deterministic"),
+        model: finalData.model_name || (finalData.is_live ? "gemini" : "deterministic-local"),
+        isLive: Boolean(finalData.is_live),
+        usage: modelUsage,
+      },
+    };
+
     appendChatBubble(
       "assistant",
       reply,
-      Boolean(data.guardrail_triggered),
-      data.pending_receipt || null,
-      data.csv_export || null
+      Boolean(finalData.guardrail_triggered),
+      finalData.pending_receipt || null,
+      finalData.csv_export || null,
+      collapsedExecData
     );
     chatHistory.push({ role: "assistant", content: reply });
-    updatePrivacyPill(data.privacy_mode);
+    updatePrivacyPill(finalData.privacy_mode);
     const previewEl = document.getElementById("masked-preview-text");
     if (previewEl) {
-      previewEl.innerText = data.masked_prompt_preview || "No external payload generated.";
+      previewEl.innerText = finalData.masked_prompt_preview || "No external payload generated.";
     }
   } catch (err) {
-    if (loadingEl && loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
+    if (liveBubble && liveBubble.parentNode) liveBubble.parentNode.removeChild(liveBubble);
     appendChatBubble("assistant", `Error contacting assistant: ${err.message}`, true);
   } finally {
     if (btn) btn.disabled = false;

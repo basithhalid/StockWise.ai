@@ -28,6 +28,14 @@ for p in [str(SRC_DIR), str(ROOT_DIR), str(CURRENT_DIR)]:
 # Standardized Module Imports
 # ---------------------------------------------------------
 try:
+    from src.agent.telemetry import emit_execution_event, track_tool_step
+except ImportError:
+    try:
+        from agent.telemetry import emit_execution_event, track_tool_step
+    except ImportError:
+        from telemetry import emit_execution_event, track_tool_step
+
+try:
     from agent.state import RestockState
     from agent.guardrails import validate_budget_bounds, sanitize_merchant_input
     from agent.po_audit import audit_purchase_order
@@ -102,36 +110,67 @@ def ingest_and_analyze_node(state: RestockState) -> Dict[str, Any]:
     # Guardrail check
     valid_budget, err = validate_budget_bounds(state.budget_lkr)
     if not valid_budget:
+        emit_execution_event(
+            "tool_failed",
+            step_id="budget_constraints",
+            tool_name="validate_budget_bounds",
+            title="Checking budget constraints",
+            description="Validating cash budget bounds",
+            status="failed",
+            detail=err,
+        )
         return {"error_message": err}
 
-    # Convert records to DataFrames
     inv_df = pd.DataFrame(state.inventory_records)
-    sales_df = pd.DataFrame(state.sales_records)
+    with track_tool_step(
+        "inventory_analysis",
+        "calculate_inventory_deficits",
+        "Analyzing inventory",
+        "Scanning current SKU stock levels, safety thresholds, expiry risk, and margins",
+        detail_fn=lambda: f"{len(inv_df)} SKUs scanned ({len(expiry_alerts)} expiry alerts, {sum(1 for p in profitability if p.get('is_low_profitability'))} low-margin)",
+    ):
+        sales_df_for_inv = pd.DataFrame(state.sales_records)
+        expiry_alerts = analyze_expiry_and_waste_risk(
+            inventory_df=inv_df,
+            sales_df=sales_df_for_inv
+        )
+        profitability = analyze_profitability_and_pricing(
+            inventory_df=inv_df,
+            sales_df=sales_df_for_inv
+        )
 
-    # Compute exact replenishment deficits
-    deficits = calculate_inventory_deficits(
-        inventory_df=inv_df,
-        sales_df=sales_df,
-        horizon_days=state.planning_horizon_days
-    )
-    overstock = detect_overstock_items(
-        inventory_df=inv_df,
-        sales_df=sales_df,
-        horizon_days=state.planning_horizon_days
-    )
-    demand_trends = analyze_demand_trends_and_market_intelligence(
-        inventory_df=inv_df,
-        sales_df=sales_df,
-        horizon_days=state.planning_horizon_days
-    )
-    expiry_alerts = analyze_expiry_and_waste_risk(
-        inventory_df=inv_df,
-        sales_df=sales_df
-    )
-    profitability = analyze_profitability_and_pricing(
-        inventory_df=inv_df,
-        sales_df=sales_df
-    )
+    with track_tool_step(
+        "sales_history_retrieval",
+        "load_sales_records",
+        "Retrieving sales history",
+        "Preparing historical daily sales records for velocity analysis",
+        detail_fn=lambda: f"{len(sales_df)} sales records processed; {len(deficits)} deficits, {len(overstock)} overstocked",
+    ):
+        sales_df = sales_df_for_inv
+        deficits = calculate_inventory_deficits(
+            inventory_df=inv_df,
+            sales_df=sales_df,
+            horizon_days=state.planning_horizon_days
+        )
+        overstock = detect_overstock_items(
+            inventory_df=inv_df,
+            sales_df=sales_df,
+            horizon_days=state.planning_horizon_days
+        )
+
+    with track_tool_step(
+        "demand_forecasting",
+        "analyze_demand_trends",
+        "Calculating demand forecasts",
+        "Computing 7-day and 30-day demand trends and spike anomalies",
+        detail_fn=lambda: f"{len(demand_trends)} SKU demand forecasts computed",
+    ):
+        demand_trends = analyze_demand_trends_and_market_intelligence(
+            inventory_df=inv_df,
+            sales_df=sales_df,
+            horizon_days=state.planning_horizon_days
+        )
+
     return {
         "deficits": deficits,
         "overstock_items": overstock,
@@ -146,21 +185,56 @@ def source_suppliers_node(state: RestockState) -> Dict[str, Any]:
     Step 2: Fetches multi-vendor quotes from SQLite and semantic delivery terms from ChromaDB.
     """
     if not state.deficits:
+        emit_execution_event(
+            "tool_skipped",
+            step_id="supplier_availability",
+            tool_name="compare_suppliers_for_skus",
+            title="Checking supplier availability",
+            description="No replenishment deficits found; supplier lookup skipped",
+            status="skipped",
+            detail="0 deficit SKUs",
+        )
+        emit_execution_event(
+            "tool_skipped",
+            step_id="moq_evaluation",
+            tool_name="evaluate_supplier_moqs",
+            title="Evaluating minimum order quantities (MOQ)",
+            description="No replenishment deficits found; MOQ evaluation skipped",
+            status="skipped",
+            detail="0 deficit SKUs",
+        )
         return {"supplier_quotes": [], "supplier_pdf_terms": []}
 
     sku_ids = [item["sku_id"] for item in state.deficits]
-    quotes = compare_suppliers_for_skus(sku_ids)
+    with track_tool_step(
+        "supplier_availability",
+        "compare_suppliers_for_skus",
+        "Checking supplier availability",
+        "Querying vendor quotes, stock availability, and delivery policies",
+        detail_fn=lambda: f"{len(quotes)} quotes across {len(sku_ids)} SKUs; {len(term_snippets)} policy terms",
+    ):
+        quotes = compare_suppliers_for_skus(sku_ids)
+        rag = SupplierRAG()
+        pdf_terms = rag.query_terms("minimum order quantities delivery schedule payment terms", top_k=2)
+        if pdf_terms:
+            term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
+        else:
+            term_snippets = [
+                "Supplier SUP-01 (Kumara Wholesale Distributors): Delivery Tuesday & Friday (2-day lead time); 7-day retail credit; 2% bulk discount on staple orders >= LKR 25,000.",
+                "Supplier SUP-02 (Pettah Central Commercial Traders): Express 1-day delivery (Mon/Wed/Sat); emergency stockout backup for Dairy/Milk Powder (SKU-001); COD or 5-day credit."
+            ]
 
-    # Query ChromaDB RAG for vendor terms (with fast fallback policy corpus)
-    rag = SupplierRAG()
-    pdf_terms = rag.query_terms("minimum order quantities delivery schedule payment terms", top_k=2)
-    if pdf_terms:
-        term_snippets = [f"Supplier {t.get('supplier_id')}: {t.get('content')}" for t in pdf_terms]
-    else:
-        term_snippets = [
-            "Supplier SUP-01 (Kumara Wholesale Distributors): Delivery Tuesday & Friday (2-day lead time); 7-day retail credit; 2% bulk discount on staple orders >= LKR 25,000.",
-            "Supplier SUP-02 (Pettah Central Commercial Traders): Express 1-day delivery (Mon/Wed/Sat); emergency stockout backup for Dairy/Milk Powder (SKU-001); COD or 5-day credit."
-        ]
+    with track_tool_step(
+        "moq_evaluation",
+        "evaluate_supplier_moqs",
+        "Evaluating minimum order quantities (MOQ)",
+        "Checking semi-continuous MOQ floors and lead times per SKU",
+        detail_fn=lambda: f"{in_stock_count}/{len(quotes)} quotes in stock (MOQ range {min_moq}–{max_moq} units)" if quotes else "No supplier quotes returned",
+    ):
+        in_stock_count = sum(1 for q in quotes if q.get("in_stock", True))
+        moq_vals = [int(q.get("moq", 1)) for q in quotes] or [0]
+        min_moq = min(moq_vals)
+        max_moq = max(moq_vals)
 
     return {
         "supplier_quotes": quotes,
@@ -174,30 +248,45 @@ def optimize_budget_node(state: RestockState) -> Dict[str, Any]:
     Incorporates historical SKU demand calibration, standing merchant rules,
     merchant replanning feedback, previous order quantities, and expiry caps.
     """
-    rules = list_merchant_rules(enabled_only=True)
-    solver_deficits = state.deficits
-    calibration_notes: list = []
-    try:
-        sku_ids = [d["sku_id"] for d in state.deficits if d.get("sku_id")]
-        outcomes = list_feedback_outcomes(sku_ids) if sku_ids else []
-        factors = compute_sku_calibration_factors(outcomes)
-        solver_deficits, calibration_notes = apply_calibration_to_deficits(
-            state.deficits, factors
-        )
-    except Exception:
-        logger.exception("Failed to compute SKU demand calibration; falling back to raw deficits")
+    with track_tool_step(
+        "budget_constraints",
+        "apply_rules_and_calibration",
+        "Checking budget constraints",
+        "Loading standing merchant rules, demand calibration, and LKR budget bounds",
+        detail_fn=lambda: f"Budget LKR {state.budget_lkr:,.2f} | {len(rules)} standing rule(s), {len(calibration_notes)} calibrated SKU(s)",
+    ):
+        rules = list_merchant_rules(enabled_only=True)
         solver_deficits = state.deficits
-        calibration_notes = []
+        calibration_notes: list = []
+        try:
+            sku_ids = [d["sku_id"] for d in state.deficits if d.get("sku_id")]
+            outcomes = list_feedback_outcomes(sku_ids) if sku_ids else []
+            factors = compute_sku_calibration_factors(outcomes)
+            solver_deficits, calibration_notes = apply_calibration_to_deficits(
+                state.deficits, factors
+            )
+        except Exception:
+            logger.exception("Failed to compute SKU demand calibration; falling back to raw deficits")
+            solver_deficits = state.deficits
+            calibration_notes = []
 
-    plan = optimize_purchasing_plan(
-        budget_lkr=state.budget_lkr,
-        deficits=solver_deficits,
-        supplier_quotes=state.supplier_quotes,
-        merchant_feedback=state.rejection_reason,
-        previous_allocations=state.optimized_items,
-        expiry_alerts=state.expiry_alerts,
-        merchant_rules=rules,
-    )
+    with track_tool_step(
+        "allocation_optimization",
+        "optimize_purchasing_plan",
+        "Optimizing product allocation",
+        "Solving MILP knapsack allocation within budget and MOQ constraints",
+        detail_fn=lambda: f"{len(plan.get('items', []))} SKUs allocated (LKR {float(plan.get('total_spent_lkr', 0.0)):,.2f})",
+    ):
+        plan = optimize_purchasing_plan(
+            budget_lkr=state.budget_lkr,
+            deficits=solver_deficits,
+            supplier_quotes=state.supplier_quotes,
+            merchant_feedback=state.rejection_reason,
+            previous_allocations=state.optimized_items,
+            expiry_alerts=state.expiry_alerts,
+            merchant_rules=rules,
+        )
+
     result: Dict[str, Any] = {
         "optimized_items": plan.get("items", []),
         "total_allocated_cost": plan.get("total_spent_lkr", 0.0),
@@ -222,18 +311,44 @@ def reason_and_draft_node(state: RestockState) -> Dict[str, Any]:
         "replanning_cycles": state.replanning_cycles
     }
 
-    # Generate explainable rationale
-    rationale = generate_tradeoff_rationale(
-        budget_lkr=state.budget_lkr,
-        deficits=state.deficits,
-        allocation_plan=allocation_plan,
-        strict_offline_mode=state.strict_offline_mode,
-    )
+    with track_tool_step(
+        "shopping_list_generation",
+        "generate_purchase_order_document",
+        "Generating the shopping list",
+        "Synthesizing supplier trade-off rationale and draft purchase order",
+        detail_fn=lambda: f"PO {draft_po.get('po_id', 'draft')} with {len(state.optimized_items)} line item(s)",
+    ):
+        rationale = generate_tradeoff_rationale(
+            budget_lkr=state.budget_lkr,
+            deficits=state.deficits,
+            allocation_plan=allocation_plan,
+            strict_offline_mode=state.strict_offline_mode,
+        )
+        draft_po = generate_purchase_order_document(allocation_plan, rationale)
 
-    # Generate draft PO document
-    draft_po = generate_purchase_order_document(allocation_plan, rationale)
-    audit_report = audit_purchase_order(draft_po, state.model_dump())
-    draft_po["audit_report"] = audit_report
+    with track_tool_step(
+        "recommendation_validation",
+        "audit_purchase_order",
+        "Validating the final recommendations",
+        "Running deterministic PO self-audit for budget, expiry, and confidence checks",
+        detail_fn=lambda: f"Audit status: {audit_report.get('status', 'UNKNOWN')} ({len(audit_report.get('checks', []))} finding(s))",
+    ):
+        audit_report = audit_purchase_order(draft_po, state.model_dump())
+        draft_po["audit_report"] = audit_report
+
+    budget = float(state.budget_lkr or 0.0)
+    spent = float(state.total_allocated_cost or 0.0)
+    emit_execution_event(
+        "execution_summary",
+        extra={
+            "products_analyzed": len(state.inventory_records or []),
+            "products_recommended": len(state.optimized_items or []),
+            "budget_lkr": budget,
+            "total_estimated_cost": spent,
+            "budget_utilization_pct": round((spent / budget) * 100.0, 1) if budget > 0 else 0.0,
+            "validation_status": audit_report.get("status", "UNKNOWN"),
+        },
+    )
 
     return {
         "agent_rationale": rationale,

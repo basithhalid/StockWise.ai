@@ -6,8 +6,11 @@ for the 7-node LangGraph StateGraph pipeline, HITL approval gate, and guardrail 
 """
 
 import io
+import json
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import pandas as pd
@@ -28,7 +31,8 @@ for p in [str(SRC_DIR), str(ROOT_DIR)]:
 
 from src.agent.runner import run_restock_pipeline, resume_pipeline_with_approval, get_shared_pipeline
 from src.agent.guardrails import validate_budget_bounds, sanitize_merchant_input, sanitize_csv_dataframe
-from src.agent.orchestrator import chat_with_stockwise_agent
+from src.agent.orchestrator import chat_with_stockwise_agent, check_model_health
+from src.agent.telemetry import execution_scope, new_execution_id, utc_now_iso
 from src.backend.db import (
     init_db,
     ensure_suppliers_seeded,
@@ -206,6 +210,7 @@ def health_check():
     _ensure_seeded()
     has_gemini_key = bool(os.getenv("API_KEY") or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
     model_name = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+    model_health = check_model_health(force=False, probe_live=False)
     return {
         "status": "ok",
         "agent": "StockWise Procurement Orchestrator",
@@ -219,8 +224,15 @@ def health_check():
             "replan"
         ],
         "llm_mode": f"Google Gemini ({model_name})" if has_gemini_key else "Deterministic Fallback Mode",
+        "model_health": model_health,
         "solver": "SciPy MILP (scipy.optimize.milp)"
     }
+
+
+@app.get("/api/model-health")
+def get_model_health(force: bool = False):
+    """Performs an honest live model reachability check and returns provider/model status."""
+    return check_model_health(force=force, probe_live=True)
 
 
 @app.get("/api/export/inventory.csv")
@@ -243,6 +255,93 @@ def export_sales_csv():
         "sales_live.csv",
         "No live sales records available to export.",
     )
+
+
+async def _prepare_analyze_records(
+    use_sample_data: bool,
+    inventory_csv: Optional[UploadFile],
+    sales_csv: Optional[UploadFile],
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Parses uploaded CSVs or loads/syncs sample SQLite records for both /api/analyze and /api/analyze/stream."""
+    parsed_inv_records = None
+    if inventory_csv is not None and inventory_csv.filename:
+        inv_bytes = await inventory_csv.read()
+        try:
+            inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
+            if inv_df.empty:
+                raise ValueError("CSV contains no data rows.")
+            parsed_inv_records = inv_df.to_dict(orient="records")
+            prepare_inventory_rows(parsed_inv_records)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
+
+    parsed_sales_records = None
+    if sales_csv is not None and sales_csv.filename:
+        sales_bytes = await sales_csv.read()
+        try:
+            sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
+            if sales_df.empty:
+                raise ValueError("CSV contains no data rows.")
+            parsed_sales_records = sales_df.to_dict(orient="records")
+            prepare_sales_rows(parsed_sales_records)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid sales CSV file: {exc}")
+
+    if not use_sample_data:
+        existing_inv = list_inventory_items() if parsed_inv_records is None else None
+        if parsed_inv_records is None and not (get_inventory_source() == "custom" and existing_inv):
+            raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
+
+        existing_sales = list_sales_records() if parsed_sales_records is None else None
+        if parsed_sales_records is None and not (get_sales_source() == "custom" and existing_sales):
+            raise HTTPException(status_code=400, detail="Please upload a sales CSV or enable sample data.")
+
+        if parsed_inv_records is not None or parsed_sales_records is not None:
+            try:
+                sync_inventory_and_sales_from_records(
+                    inventory_records=parsed_inv_records,
+                    sales_records=parsed_sales_records,
+                    inventory_source="custom" if parsed_inv_records is not None else None,
+                    sales_source="custom" if parsed_sales_records is not None else None,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid CSV file: {exc}")
+
+        return list_inventory_items(), list_sales_records()
+
+    switching_to_sample = get_inventory_source() == "custom" or get_sales_source() == "custom"
+    sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
+    sample_sales_path = ROOT_DIR / "data" / "sample_sales.csv"
+
+    inv_to_sync = parsed_inv_records
+    inv_source = "custom" if parsed_inv_records is not None else None
+    if inv_to_sync is None and switching_to_sample and sample_inv_path.exists():
+        inv_to_sync = sanitize_csv_dataframe(pd.read_csv(sample_inv_path)).to_dict(orient="records")
+        inv_source = "sample"
+
+    sales_to_sync = parsed_sales_records
+    sales_source = "custom" if parsed_sales_records is not None else None
+    if sales_to_sync is None and switching_to_sample and sample_sales_path.exists():
+        sales_to_sync = sanitize_csv_dataframe(pd.read_csv(sample_sales_path)).to_dict(orient="records")
+        sales_source = "sample"
+
+    if inv_to_sync is not None or sales_to_sync is not None:
+        sync_inventory_and_sales_from_records(
+            inventory_records=inv_to_sync,
+            sales_records=sales_to_sync,
+            inventory_source=inv_source,
+            sales_source=sales_source,
+        )
+    if inv_to_sync is None:
+        ensure_inventory_seeded(str(sample_inv_path))
+    if sales_to_sync is None:
+        ensure_sales_seeded(str(sample_sales_path))
+
+    return list_inventory_items(), list_sales_records()
+
+
+def _sse_format(payload: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, default=str)}\n\n"
 
 
 @app.post("/api/analyze")
@@ -273,83 +372,11 @@ async def analyze_restock(
         )
 
     try:
-        parsed_inv_records = None
-        if inventory_csv is not None and inventory_csv.filename:
-            inv_bytes = await inventory_csv.read()
-            try:
-                inv_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(inv_bytes)))
-                if inv_df.empty:
-                    raise ValueError("CSV contains no data rows.")
-                parsed_inv_records = inv_df.to_dict(orient="records")
-                prepare_inventory_rows(parsed_inv_records)
-            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid inventory CSV file: {exc}")
-
-        parsed_sales_records = None
-        if sales_csv is not None and sales_csv.filename:
-            sales_bytes = await sales_csv.read()
-            try:
-                sales_df = sanitize_csv_dataframe(pd.read_csv(io.BytesIO(sales_bytes)))
-                if sales_df.empty:
-                    raise ValueError("CSV contains no data rows.")
-                parsed_sales_records = sales_df.to_dict(orient="records")
-                prepare_sales_rows(parsed_sales_records)
-            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid sales CSV file: {exc}")
-
-        if not use_sample_data:
-            existing_inv = list_inventory_items() if parsed_inv_records is None else None
-            if parsed_inv_records is None and not (get_inventory_source() == "custom" and existing_inv):
-                raise HTTPException(status_code=400, detail="Please upload an inventory CSV or enable sample data.")
-
-            existing_sales = list_sales_records() if parsed_sales_records is None else None
-            if parsed_sales_records is None and not (get_sales_source() == "custom" and existing_sales):
-                raise HTTPException(status_code=400, detail="Please upload a sales CSV or enable sample data.")
-
-            if parsed_inv_records is not None or parsed_sales_records is not None:
-                try:
-                    sync_inventory_and_sales_from_records(
-                        inventory_records=parsed_inv_records,
-                        sales_records=parsed_sales_records,
-                        inventory_source="custom" if parsed_inv_records is not None else None,
-                        sales_source="custom" if parsed_sales_records is not None else None,
-                    )
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=f"Invalid CSV file: {exc}")
-
-            inv_records = list_inventory_items()
-            sales_records = list_sales_records()
-        else:
-            switching_to_sample = get_inventory_source() == "custom" or get_sales_source() == "custom"
-            sample_inv_path = ROOT_DIR / "data" / "sample_inventory.csv"
-            sample_sales_path = ROOT_DIR / "data" / "sample_sales.csv"
-
-            inv_to_sync = parsed_inv_records
-            inv_source = "custom" if parsed_inv_records is not None else None
-            if inv_to_sync is None and switching_to_sample and sample_inv_path.exists():
-                inv_to_sync = sanitize_csv_dataframe(pd.read_csv(sample_inv_path)).to_dict(orient="records")
-                inv_source = "sample"
-
-            sales_to_sync = parsed_sales_records
-            sales_source = "custom" if parsed_sales_records is not None else None
-            if sales_to_sync is None and switching_to_sample and sample_sales_path.exists():
-                sales_to_sync = sanitize_csv_dataframe(pd.read_csv(sample_sales_path)).to_dict(orient="records")
-                sales_source = "sample"
-
-            if inv_to_sync is not None or sales_to_sync is not None:
-                sync_inventory_and_sales_from_records(
-                    inventory_records=inv_to_sync,
-                    sales_records=sales_to_sync,
-                    inventory_source=inv_source,
-                    sales_source=sales_source,
-                )
-            if inv_to_sync is None:
-                ensure_inventory_seeded(str(sample_inv_path))
-            if sales_to_sync is None:
-                ensure_sales_seeded(str(sample_sales_path))
-
-            inv_records = list_inventory_items()
-            sales_records = list_sales_records()
+        inv_records, sales_records = await _prepare_analyze_records(
+            use_sample_data=use_sample_data,
+            inventory_csv=inventory_csv,
+            sales_csv=sales_csv,
+        )
 
         state_output = run_restock_pipeline(
             budget_lkr=budget_lkr,
@@ -376,6 +403,93 @@ async def analyze_restock(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Pipeline execution error: {str(e)}")
+
+
+@app.post("/api/analyze/stream")
+async def analyze_restock_stream(
+    budget_lkr: float = Form(30000.0),
+    planning_horizon_days: int = Form(7),
+    use_sample_data: bool = Form(True),
+    strict_offline_mode: bool = Form(False),
+    thread_id: str = Form("web_dashboard_session"),
+    inventory_csv: Optional[UploadFile] = File(None),
+    sales_csv: Optional[UploadFile] = File(None),
+):
+    """
+    Executes the LangGraph restock pipeline and streams real backend tool events via Server-Sent Events (SSE).
+    """
+    _ensure_seeded()
+
+    valid_budget, budget_err = validate_budget_bounds(budget_lkr)
+    if not valid_budget:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "guardrail_triggered": True,
+                "guardrail_type": "BUDGET_BOUNDS",
+                "error_message": budget_err,
+            }
+        )
+
+    inv_records, sales_records = await _prepare_analyze_records(
+        use_sample_data=use_sample_data,
+        inventory_csv=inventory_csv,
+        sales_csv=sales_csv,
+    )
+
+    execution_id = new_execution_id("plan")
+    event_q: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            with execution_scope(execution_id, event_q.put):
+                state_output = run_restock_pipeline(
+                    budget_lkr=budget_lkr,
+                    inventory_records=inv_records,
+                    sales_records=sales_records,
+                    thread_id=thread_id,
+                    planning_horizon_days=planning_horizon_days,
+                    strict_offline_mode=strict_offline_mode,
+                )
+            _LAST_ANALYZED_STATE[thread_id] = state_output
+            _LAST_ANALYZED_STATE["latest"] = state_output
+            expiry_promo = generate_expiry_promo_whatsapp(state_output.get("expiry_alerts", []))
+            event_q.put({
+                "event_type": "final_result",
+                "execution_id": execution_id,
+                "timestamp": utc_now_iso(),
+                "payload": {
+                    "guardrail_triggered": False,
+                    "thread_id": thread_id,
+                    "current_node": "human_approval_gate",
+                    "expiry_promo_whatsapp": expiry_promo,
+                    "state": state_output,
+                },
+            })
+        except Exception as exc:
+            event_q.put({
+                "event_type": "error",
+                "execution_id": execution_id,
+                "timestamp": utc_now_iso(),
+                "error_message": f"Pipeline execution error: {exc}",
+            })
+        finally:
+            event_q.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _stream():
+        while True:
+            item = event_q.get()
+            if item is None:
+                break
+            yield _sse_format(item)
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/decision")
@@ -425,18 +539,14 @@ def process_human_decision(req: DecisionRequest):
     }
 
 
-@app.post("/api/chat")
-def chat_copilot_endpoint(req: ChatRequest):
-    """
-    Conversational AI Copilot endpoint grounded on the store's live LangGraph RestockState.
-    """
+def _resolve_chat_state(req: ChatRequest) -> dict:
+    """Loads or bootstraps the grounded RestockState for both /api/chat and /api/chat/stream."""
     state_values = _LAST_ANALYZED_STATE.get(req.thread_id) or _LAST_ANALYZED_STATE.get("latest")
     if not state_values:
         config = {"configurable": {"thread_id": req.thread_id}}
         snapshot = get_shared_pipeline().get_state(config)
         state_values = snapshot.values if snapshot and snapshot.values else {}
 
-    # If no session has run yet, bootstrap default sample state so the chatbot is immediately grounded
     if not state_values:
         _ensure_seeded()
         ensure_inventory_seeded(str(ROOT_DIR / "data" / "sample_inventory.csv"))
@@ -453,14 +563,71 @@ def chat_copilot_endpoint(req: ChatRequest):
         )
         _LAST_ANALYZED_STATE[req.thread_id] = state_values
         _LAST_ANALYZED_STATE["latest"] = state_values
+    return state_values
 
-    result = chat_with_stockwise_agent(
+
+@app.post("/api/chat")
+def chat_copilot_endpoint(req: ChatRequest):
+    """
+    Conversational AI Copilot endpoint grounded on the store's live LangGraph RestockState.
+    """
+    state_values = _resolve_chat_state(req)
+    return chat_with_stockwise_agent(
         message=req.message,
         state=state_values,
         history=req.history,
         strict_offline_mode=req.strict_offline_mode,
     )
-    return result
+
+
+@app.post("/api/chat/stream")
+def chat_copilot_stream_endpoint(req: ChatRequest):
+    """
+    Streams real backend tool execution, model usage, and the final copilot response via SSE.
+    """
+    execution_id = new_execution_id("chat")
+    event_q: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            with execution_scope(execution_id, event_q.put):
+                state_values = _resolve_chat_state(req)
+                result = chat_with_stockwise_agent(
+                    message=req.message,
+                    state=state_values,
+                    history=req.history,
+                    strict_offline_mode=req.strict_offline_mode,
+                )
+            event_q.put({
+                "event_type": "final_result",
+                "execution_id": execution_id,
+                "timestamp": utc_now_iso(),
+                "payload": result,
+            })
+        except Exception as exc:
+            event_q.put({
+                "event_type": "error",
+                "execution_id": execution_id,
+                "timestamp": utc_now_iso(),
+                "error_message": f"Chat execution error: {exc}",
+            })
+        finally:
+            event_q.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _stream():
+        while True:
+            item = event_q.get()
+            if item is None:
+                break
+            yield _sse_format(item)
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/orders")
