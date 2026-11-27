@@ -652,6 +652,9 @@ else:
                 new_safe = n2.number_input("Safety Stock", min_value=0, value=int(item_draft.get("min_safety_stock") or 10), step=1, key="st_add_inv_safe")
                 new_cost = n3.number_input("Unit Cost (LKR)", min_value=0.0, value=float(item_draft.get("unit_cost_lkr") or 0.0), step=10.0, key="st_add_inv_cost")
                 new_price = n4.number_input("Selling Price (LKR)", min_value=0.0, value=float(item_draft.get("selling_price_lkr") or 0.0), step=10.0, key="st_add_inv_price")
+                new_exp = st.text_input("Expiry Date (YYYY-MM-DD, optional)", value=str(item_draft.get("expiry_date") or ""), key="st_add_inv_exp")
+                if float(new_price) < float(new_cost):
+                    st.warning(f"⚠️ Selling price (LKR {float(new_price):,.2f}) is lower than unit cost (LKR {float(new_cost):,.2f}).")
                 sup_mode = st.selectbox("Supplier Assignment", ["No Supplier Yet", "Existing Supplier", "New Supplier"], key="st_add_sup_mode")
                 sup_assignment = None
                 if sup_mode == "Existing Supplier":
@@ -695,7 +698,7 @@ else:
                         min_safety_stock=int(new_safe),
                         unit_cost_lkr=float(new_cost),
                         selling_price_lkr=float(new_price),
-                        expiry_date=item_draft.get("expiry_date") or None,
+                        expiry_date=new_exp.strip() or None,
                         supplier_assignment=sup_assignment,
                         actor="streamlit_chat_hitl",
                     )

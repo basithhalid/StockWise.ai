@@ -6,8 +6,9 @@ Store-scoped inventory lookup, transactional stock updates, movement ledger, reo
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -273,12 +274,31 @@ class InventoryService:
             ("unit_cost_lkr", unit_cost_lkr),
             ("selling_price_lkr", selling_price_lkr),
         ):
-            if isinstance(val, bool) or float(val) < 0:
+            if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) < 0:
                 return BusinessResult(
                     status=BusinessStatus.VALIDATION_ERROR,
                     entity_type="inventory",
                     confidence=0.0,
-                    message=f"{fname} must be non-negative.",
+                    message=f"{fname} must be a non-negative finite number.",
+                )
+
+        final_exp = (str(expiry_date or "").strip() or None)
+        if final_exp is not None:
+            try:
+                parsed_exp = datetime.strptime(final_exp, "%Y-%m-%d").date()
+            except ValueError:
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="inventory",
+                    confidence=0.0,
+                    message="expiry_date must be a valid YYYY-MM-DD date.",
+                )
+            if parsed_exp < date.today():
+                return BusinessResult(
+                    status=BusinessStatus.VALIDATION_ERROR,
+                    entity_type="inventory",
+                    confidence=0.0,
+                    message=f"expiry_date ({final_exp}) cannot be in the past.",
                 )
 
         # Validate optional supplier assignment upfront before opening write transaction
@@ -370,7 +390,6 @@ class InventoryService:
         norm_name = db_mod.normalize_entity_text(cleaned_name)
         brand, size_unit = db_mod.parse_product_metadata(cleaned_name)
         final_cat = (str(category or "").strip() or "Groceries")
-        final_exp = (str(expiry_date or "").strip() or None)
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         resolved_path = db_mod._resolve_db_path(self.db_path)
         db_mod.init_db(resolved_path)
@@ -554,6 +573,16 @@ class InventoryService:
             db_path=resolved_path,
         )
 
+        warnings_list: List[str] = []
+        if s_price < u_cost:
+            warnings_list.append(
+                f"Selling price (LKR {s_price:,.2f}) is lower than unit cost (LKR {u_cost:,.2f}) — negative margin."
+            )
+        if sup_mode in ("existing", "new") and s_price < sup_price:
+            warnings_list.append(
+                f"Selling price (LKR {s_price:,.2f}) is lower than supplier wholesale price (LKR {sup_price:,.2f})."
+            )
+
         record = {
             "sku_id": cleaned_sku,
             "product_name": cleaned_name,
@@ -565,7 +594,9 @@ class InventoryService:
             "expiry_date": final_exp,
             "updated_at": now_ts,
             "store_id": self.store_id,
+            "warnings": warnings_list,
         }
+        warn_suffix = (" Warning: " + " ".join(warnings_list)) if warnings_list else ""
         return BusinessResult(
             status=BusinessStatus.ZERO_STOCK if stk == 0 else BusinessStatus.FOUND,
             entity_type="inventory",
@@ -573,7 +604,7 @@ class InventoryService:
             source="database",
             last_updated=now_ts,
             confidence=1.0,
-            message=f"Added {cleaned_name} ({cleaned_sku}) to inventory with {stk} units.",
+            message=f"Added {cleaned_name} ({cleaned_sku}) to inventory with {stk} units.{warn_suffix}",
         )
 
     def get_stock_movements(self, sku_id: Optional[str] = None, limit: int = 50) -> BusinessResult:

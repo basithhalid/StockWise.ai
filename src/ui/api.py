@@ -816,6 +816,7 @@ def add_inventory_item_endpoint(req: AddInventoryItemRequest):
     return {
         "status": res.status.value,
         "item": res.data,
+        "warnings": (res.data or {}).get("warnings", []),
         "message": res.message,
         "inventory_records": live_inventory,
     }

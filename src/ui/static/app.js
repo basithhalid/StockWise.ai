@@ -1788,6 +1788,7 @@ function renderPendingAddInventoryCard(actionId, pendingAction) {
           <input data-add-field="new_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
       </div>
+      <div data-add-warning="true" class="hidden rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800"></div>
       <div data-add-status="true" class="hidden text-xs font-medium"></div>
       <div class="flex justify-end">
         <button type="button" data-add-confirm="true" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition">
@@ -1801,10 +1802,39 @@ function wirePendingAddInventoryCard(cardEl) {
   if (!cardEl) return;
   const btn = cardEl.querySelector('[data-add-confirm="true"]');
   const statusEl = cardEl.querySelector('[data-add-status="true"]');
+  const warnEl = cardEl.querySelector('[data-add-warning="true"]');
   const modeSel = cardEl.querySelector('[data-add-field="supplier_mode"]');
   const exBox = cardEl.querySelector('[data-add-sup-existing="true"]');
   const newBox = cardEl.querySelector('[data-add-sup-new="true"]');
   const exSel = cardEl.querySelector('[data-add-field="existing_supplier_id"]');
+
+  const refreshPriceWarning = () => {
+    if (!warnEl) return;
+    const cost = Number((cardEl.querySelector('[data-add-field="unit_cost_lkr"]') || {}).value || 0);
+    const sell = Number((cardEl.querySelector('[data-add-field="selling_price_lkr"]') || {}).value || 0);
+    const mode = modeSel ? modeSel.value : "none";
+    const supField = mode === "existing" ? "existing_unit_price" : mode === "new" ? "new_unit_price" : null;
+    const supPrice = supField ? Number((cardEl.querySelector(`[data-add-field="${supField}"]`) || {}).value || 0) : null;
+    const msgs = [];
+    if (sell >= 0 && cost >= 0 && sell < cost) {
+      msgs.push(`Selling price (LKR ${fmtLKR(sell)}) is lower than unit cost (LKR ${fmtLKR(cost)}).`);
+    }
+    if (supPrice !== null && supPrice > 0 && sell >= 0 && sell < supPrice) {
+      msgs.push(`Selling price (LKR ${fmtLKR(sell)}) is lower than supplier wholesale price (LKR ${fmtLKR(supPrice)}).`);
+    }
+    if (msgs.length > 0) {
+      warnEl.textContent = `Warning: ${msgs.join(" ")}`;
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.textContent = "";
+      warnEl.classList.add("hidden");
+    }
+  };
+  ["unit_cost_lkr", "selling_price_lkr", "existing_unit_price", "new_unit_price"].forEach((fname) => {
+    const inp = cardEl.querySelector(`[data-add-field="${fname}"]`);
+    if (inp) inp.addEventListener("input", refreshPriceWarning);
+  });
+  refreshPriceWarning();
 
   if (modeSel) {
     modeSel.addEventListener("change", async () => {
@@ -1849,6 +1879,19 @@ function wirePendingAddInventoryCard(cardEl) {
       }
     };
     if (!payload.product_name) return showErr("Product Name is required.");
+    if (payload.current_stock < 0 || payload.min_safety_stock < 0) return showErr("Stock quantities cannot be negative.");
+    if (payload.unit_cost_lkr < 0 || payload.selling_price_lkr < 0) return showErr("Unit Cost and Selling Price cannot be negative.");
+    if (payload.expiry_date) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(payload.expiry_date)) return showErr("Expiry Date must use YYYY-MM-DD format.");
+      const parsed = new Date(`${payload.expiry_date}T00:00:00`);
+      const [yy, mm, dd] = payload.expiry_date.split("-").map(Number);
+      if (Number.isNaN(parsed.getTime()) || parsed.getFullYear() !== yy || parsed.getMonth() + 1 !== mm || parsed.getDate() !== dd) {
+        return showErr("Expiry Date is not a valid calendar date.");
+      }
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (parsed < today) return showErr("Expiry Date cannot be in the past.");
+    }
     if (supMode === "existing") {
       payload.supplier_id = val("existing_supplier_id");
       payload.supplier_unit_price_lkr = Number(val("existing_unit_price") || 0);

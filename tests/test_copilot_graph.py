@@ -206,6 +206,26 @@ def test_add_item_to_inventory_via_chat_and_api_hitl(tmp_path: Path, monkeypatch
     quotes_99 = db_mod.compare_suppliers_for_skus([new_sku], db_path=db_path)
     assert len(quotes_99) == 1 and quotes_99[0]["supplier_id"] == "SUP-99"
 
+    # 7. Expiry date validation (bad format & past date rejected) + negative price rejected
+    bad_exp_fmt = client.post("/api/inventory/add", json={"product_name": "Test Item A", "expiry_date": "2026-02-30"})
+    assert bad_exp_fmt.status_code == 422
+    bad_exp_past = client.post("/api/inventory/add", json={"product_name": "Test Item B", "expiry_date": "2020-01-01"})
+    assert bad_exp_past.status_code == 422
+    neg_price = client.post("/api/inventory/add", json={"product_name": "Test Item C", "unit_cost_lkr": -50.0})
+    assert neg_price.status_code == 422
+
+    # 8. Warning when selling price < unit cost (still allowed with explicit warning)
+    low_sell = client.post("/api/inventory/add", json={
+        "product_name": "Promo Biscuits 200g",
+        "current_stock": 5,
+        "unit_cost_lkr": 300.0,
+        "selling_price_lkr": 250.0,
+        "expiry_date": "2028-01-15",
+    })
+    assert low_sell.status_code == 200
+    assert len(low_sell.json()["warnings"]) >= 1
+    assert "lower than unit cost" in low_sell.json()["warnings"][0].lower()
+
 
 def test_copilot_clarifying_questions_in_suitable_areas(tmp_path: Path):
     db_path = _seed_store(tmp_path)
