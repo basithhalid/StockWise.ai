@@ -227,11 +227,13 @@ sequenceDiagram
 
 ## 9. Agent Workflow
 
-The execution lifecycle traverses 7 nodes and a conditional edge router (`route_after_approval`) in `src/agent/graph.py`:
+StockWise AI runs **two complementary LangGraph `StateGraph` pipelines**:
+1. **7-Node Procurement Pipeline (`src/agent/graph.py`)** — end-to-end restock analysis, SciPy MILP optimization, PO drafting, and HITL replanning.
+2. **5-Node Copilot Graph (`src/agent/copilot_graph.py`)** — conversational retail assistant with guardrails, entity resolution, disambiguation, and HITL write gates.
 
 ![StockWise Agent Workflow](docs/images/stockwise_agent_workflow.jpg)
 
-### AI Agent Workflow Diagram (Mermaid)
+### 7-Node Procurement Pipeline Workflow Diagram (Mermaid) — `src/agent/graph.py`
 
 ```mermaid
 flowchart LR
@@ -275,6 +277,45 @@ flowchart LR
 7. **`replan` (`replan_node`):**
    - Reached when `state.is_approved == False` and `state.replanning_cycles < state.max_replanning_cycles` (`3`).
    - Runs `sanitize_merchant_input(state.rejection_reason)`, increments `replanning_cycles` by `1`, and loops back to `optimize_budget`.
+
+---
+
+### 5-Node AI Copilot Workflow Diagram (Mermaid) — `src/agent/copilot_graph.py`
+
+```mermaid
+flowchart LR
+    C_START(["Start:<br/>CopilotState (Merchant Message)"]) --> C1["Node 1: guardrail_check<br/>(guardrail_node)"]
+    C1 -->|"_route_after_guardrail:<br/>is_safe == False"| C_BLK(["END:<br/>Blocked by Guardrails"])
+    C1 -->|"_route_after_guardrail:<br/>is_safe == True"| C2["Node 2: classify<br/>(classify_node)"]
+    C2 --> C3["Node 3: retrieve_context<br/>(retrieve_context_node · BusinessContextEngine)"]
+
+    C3 -->|"_route_after_retrieve:<br/>ambiguous_candidates"| C4["Node 4: clarify<br/>(ambiguity_clarify_node)"]
+    C3 -->|"_route_after_retrieve:<br/>inventory_add / product_registration / inventory_update"| C5["Node 5: write_gate<br/>(write_approval_gate_node · HITL)"]
+    C3 -->|"_route_after_retrieve:<br/>read / analysis / general"| C_LLM(["END:<br/>orchestrator.py (PrivacyShield ↔ Gemini / Offline Fallback)"])
+
+    C4 --> C_END1(["END:<br/>Ask Merchant to Disambiguate"])
+    C5 --> C_END2(["END:<br/>Pending Approval or Confirmed DB Write"])
+```
+
+#### Step-by-Step Copilot Node Execution
+
+1. **`guardrail_check` (`guardrail_node`):**
+   - Runs `sanitize_merchant_input` to block prompt-injection phrases and unsafe patterns before any lookup or LLM call.
+2. **`classify` (`classify_node`):**
+   - Deterministically classifies retail intent (`inventory_query`, `product_discovery`, `supplier_discovery`, `sales_analysis`, `procurement_request`, `inventory_update`, `inventory_add`, `product_registration`, `general_business`) and extracts SKU/supplier/quantity entities.
+3. **`retrieve_context` (`retrieve_context_node`):**
+   - Queries `BusinessContextEngine` (`src/domain/`) for live SQLite inventory, product/supplier resolution, analytics, and procurement status.
+4. **`clarify` (`ambiguity_clarify_node`):**
+   - Reached when multiple catalog products or suppliers match a partial query; returns disambiguation candidates to the user.
+5. **`write_gate` (`write_approval_gate_node`):**
+   - Reached for write intents (`inventory_add`, `product_registration`, `inventory_update`); enforces `confirmed_write=True` before mutating SQLite.
+
+#### Upgraded Copilot Capabilities (Supervisor, BI, Simulator, Memory & Evidence)
+- **Hybrid Pydantic Intent Classifier (`IntentClassification`):** Evaluates deterministic confidence first, escalates uncertain online queries to structured Gemini classification, and blocks low-confidence (`< 0.65`) requests from triggering write gates.
+- **Supervisor & Validation Nodes (`copilot_graph.py`):** `context_loader` → `classify` → `supervisor` → `retrieve_context` → `result_validation` → `clarify` / `write_gate` / `audit_memory`.
+- **Business Intelligence & Proactive Alerts (`src/domain/analytics_service.py`):** Deterministic `get_top_revenue_products`, `get_declining_demand_products`, `get_inventory_valuation_and_turnover`, `get_poor_profitability_products`, and `get_proactive_alerts` (`GET /api/alerts`).
+- **Read-Only What-If Simulator (`src/forecasting/simulator.py`):** Simulates budget, supplier price %, demand %, and slow-moving exclusion scenarios without modifying SQLite.
+- **Business Preferences & Evidence Panels (`src/backend/db.py`, `src/ui/api.py`, `src/ui/static/`):** `business_preferences` CRUD (`/api/preferences`), structured KPI/table/simulation cards, and expandable *"How did StockWise reach this decision?"* panels.
 
 ---
 

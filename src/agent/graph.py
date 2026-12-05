@@ -512,8 +512,25 @@ def create_stockwise_pipeline(checkpointer=None):
     workflow.add_edge("replan", "optimize_budget")
     workflow.add_edge("export_order", END)
 
-    # 5. Compile with an interrupt before the approval gate
-    memory = checkpointer or MemorySaver()
+    # 5. Compile with a persistent SQLite checkpointer (falling back to MemorySaver)
+    if checkpointer is not None:
+        memory = checkpointer
+    else:
+        try:
+            import os
+            import sqlite3
+            import tempfile
+            from langgraph.checkpoint.sqlite import SqliteSaver
+
+            db_path = Path(os.getenv("STOCKWISE_DB_PATH", str(ROOT_DIR / "data" / "stockwise.db"))).resolve()
+            if db_path.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+                memory = MemorySaver()
+            else:
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(db_path.parent / "checkpoints.db"), check_same_thread=False)
+                memory = SqliteSaver(conn)
+        except Exception:
+            memory = MemorySaver()
     app = workflow.compile(
         checkpointer=memory,
         interrupt_before=["human_approval_gate"]

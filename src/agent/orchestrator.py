@@ -3,15 +3,17 @@ src/agent/orchestrator.py
 Google Gemini trade-off synthesis, tool orchestrator, and conversational retail copilot chatbot.
 """
 
+from collections import OrderedDict
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time as _time
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
 
 try:
@@ -52,6 +54,37 @@ load_dotenv(_SRC_DIR / ".env")
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 _GEMINI_COOLDOWN_UNTIL = 0.0
+_CHAT_RESPONSE_CACHE: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+_CHAT_CACHE_MAX = 64
+_FAST_PATH_ENTITY_TYPES = frozenset({
+    "inventory_valuation",
+    "sales_velocity_ranking",
+    "supplier",
+    "procurement_performance",
+    "business_preferences",
+    "abc_classification",
+    "product_context",
+})
+_REASONING_CUE_RE = re.compile(
+    r"\b(?:why|should|compare|explain|recommend|suggest|plan|strategy|trade-?off|switch|instead|what\s+if|simulate)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_CUE_RE = re.compile(
+    r"\b(?:it|them|those|that|this|same|why|compare|instead|what\s+about|also|more)\b",
+    re.IGNORECASE,
+)
+
+
+def _encode_slice_compact(val: Any, key: str = "") -> str:
+    """Encodes multi-row flat list-of-dict slices as pipe-delimited rows to save ~45-55% tokens."""
+    if isinstance(val, str):
+        return val
+    if key != "expiry_alerts" and isinstance(val, list) and len(val) >= 2 and all(isinstance(r, dict) for r in val):
+        cols = list(dict.fromkeys(k for r in val for k, v in r.items() if v not in (None, "")))
+        if cols and not any(isinstance(r.get(c), (dict, list)) for r in val for c in cols):
+            rows = ["|".join("" if r.get(c) is None else str(r.get(c)) for c in cols) for r in val]
+            return "|".join(cols) + ";" + ";".join(rows)
+    return json.dumps(val, separators=(",", ":"), default=str)
 _VALID_GEMINI_MODELS = {
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
@@ -374,12 +407,362 @@ def generate_tradeoff_rationale(
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _deterministic_copilot_reply(message: str, state: Dict[str, Any]) -> str:
+def _build_evidence_and_ui_payload(routing: Dict[str, Any], state: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Builds grounded decision-evidence metadata and structured UI payload from tool results."""
+    tool_results = [r for r in (routing.get("tool_results") or []) if isinstance(r, dict)]
+    cls_info = routing.get("intent_classification") or {}
+    validation = routing.get("validation_report") or {}
+
+    data_used: List[str] = list(cls_info.get("required_data") or [])
+    source_records: List[str] = []
+    calc_summaries: List[str] = []
+    assumptions: List[str] = []
+    risks: List[str] = []
+    kpis: List[Dict[str, Any]] = []
+    tables: List[Dict[str, Any]] = []
+    simulation_card: Optional[Dict[str, Any]] = None
+
+    for tr in tool_results:
+        etype = str(tr.get("entity_type") or "store_record")
+        src = str(tr.get("source") or "database")
+        if etype not in data_used:
+            data_used.append(etype)
+        data = tr.get("data")
+        if isinstance(data, dict):
+            if data.get("source_records"):
+                source_records.append(str(data["source_records"]))
+            if data.get("calculation_method"):
+                calc_summaries.append(str(data["calculation_method"]))
+            for a in (data.get("assumptions") or []):
+                if str(a) not in assumptions:
+                    assumptions.append(str(a))
+            if etype == "what_if_simulation" and data.get("is_simulated"):
+                simulation_card = data
+                for r in (data.get("risks") or []):
+                    risks.append(str(r))
+                cur = data.get("current_scenario") or {}
+                sim = data.get("simulated_scenario") or {}
+                deltas = data.get("financial_deltas") or {}
+                kpis.extend([
+                    {"label": "Current Budget", "value": f"LKR {float(cur.get('budget_lkr') or 0):,.2f}"},
+                    {"label": "Simulated Spend", "value": f"LKR {float(sim.get('allocated_cost_lkr') or 0):,.2f}"},
+                    {"label": "Fulfilled SKUs", "value": f"{cur.get('fulfilled_skus_count', 0)} -> {sim.get('fulfilled_skus_count', 0)}"},
+                    {"label": "Spend Delta", "value": f"LKR {float(deltas.get('spend_delta_lkr') or 0):+,.2f}"},
+                ])
+            elif etype == "inventory_valuation" and isinstance(data.get("value"), dict):
+                v = data["value"]
+                kpis.extend([
+                    {"label": "Cost Valuation", "value": f"LKR {float(v.get('cost_valuation_lkr') or 0):,.2f}"},
+                    {"label": "Retail Valuation", "value": f"LKR {float(v.get('retail_valuation_lkr') or 0):,.2f}"},
+                    {"label": "Total Units", "value": f"{int(v.get('total_units') or 0):,}"},
+                    {"label": "Weekly Turnover", "value": f"{v.get('weekly_turnover_ratio', 0)}x"},
+                ])
+            elif isinstance(data.get("value"), list) and data["value"] and isinstance(data["value"][0], dict):
+                tables.append({"title": data.get("metric") or etype, "rows": data["value"][:10]})
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            tables.append({"title": etype.replace("_", " ").title(), "rows": data[:10]})
+            source_records.append(f"{src}: {etype} ({len(data)} row(s))")
+
+    if not source_records:
+        source_records.append(
+            f"RestockState: {len(state.get('deficits') or [])} deficits, "
+            f"{len(state.get('expiry_alerts') or [])} expiry alerts, "
+            f"{len(state.get('optimized_items') or [])} PO items"
+        )
+    if not calc_summaries:
+        calc_summaries.append("Deterministic BusinessContextEngine / SciPy MILP constraints")
+
+    evidence_panel = {
+        "data_used": data_used,
+        "source_records": source_records,
+        "calculation_summary": "; ".join(calc_summaries),
+        "constraints_applied": [
+            "LKR budget bounds (1,000 - 1,000,000)",
+            "Supplier MOQ and in-stock availability",
+            "3-day perishability guard",
+            "PrivacyShield masking before cloud LLM",
+        ],
+        "assumptions": assumptions or ["Calculations reflect current SQLite inventory and 14-day sales velocity."],
+        "risks": risks,
+        "confidence": float(cls_info.get("confidence") or 1.0),
+        "data_timestamp": validation.get("validated_at") or utc_now_iso(),
+    }
+    ui_payload = {
+        "kpis": kpis,
+        "tables": tables,
+        "simulation": simulation_card,
+        "supervisor_branch": routing.get("supervisor_branch") or "GENERAL",
+        "intent_classification": cls_info,
+    }
+    return evidence_panel, ui_payload
+
+
+def _format_tool_results_summary(
+    tool_results: Optional[List[Dict[str, Any]]],
+    message: str = "",
+) -> Optional[str]:
+    """Formats structured tool outputs cleanly for offline/fallback responses without generic text."""
+    ql = (message or "").lower()
+    # Prefer inventory_health if user explicitly asked to reorder/restock alongside POs
+    ordered_results = list(tool_results or [])
+    if any(k in ql for k in ("reorder", "restock", "shortfall", "deficit", "below safety", "low stock", "overstock")):
+        ordered_results.sort(key=lambda r: 0 if isinstance(r, dict) and r.get("entity_type") == "inventory_health" else 1)
+    elif any(k in ql for k in ("policy", "policies", "credit", "volume", "term", "delivery", "discount")):
+        ordered_results.sort(key=lambda r: 0 if isinstance(r, dict) and r.get("entity_type") == "supplier_policies" else 1)
+    elif any(k in ql for k in ("performance", "approval rate", "how many orders", "total spent")):
+        ordered_results.sort(key=lambda r: 0 if isinstance(r, dict) and r.get("entity_type") == "procurement_performance" else 1)
+
+    for tr in ordered_results:
+        if not isinstance(tr, dict):
+            continue
+        etype = tr.get("entity_type")
+        status = tr.get("status")
+        data = tr.get("data")
+        if etype == "cross_domain_insights" and isinstance(data, dict):
+            rows = data.get("value") or []
+            if not rows:
+                return "No cross-domain conflicts detected across inventory, margins, suppliers, or expiry constraints."
+            lines = [f"**Cross-Domain Causal Insights ({len(rows)} prioritized conflict(s)):**"]
+            for r in rows[:5]:
+                domains = " × ".join(r.get("domains") or [])
+                lines.append(
+                    f"- **[{r.get('severity')}] {r.get('product_name')} ({r.get('sku_id')})** *({domains})*: "
+                    f"{r.get('cause')} **Constraint:** {r.get('constraint')} **Action:** {r.get('recommended_action')}"
+                )
+            return "\n".join(lines)
+        if etype == "what_if_simulation" and isinstance(data, dict) and data.get("is_simulated"):
+            cur = data.get("current_scenario") or {}
+            sim = data.get("simulated_scenario") or {}
+            deltas = data.get("financial_deltas") or {}
+            lines = [
+                "**What-If Business Simulation (Read-Only — Live Records Unchanged):**",
+                f"- **Current Scenario:** Budget LKR {float(cur.get('budget_lkr') or 0):,.2f} | Spend LKR {float(cur.get('allocated_cost_lkr') or 0):,.2f} | Fulfilled {cur.get('fulfilled_skus_count', 0)}/{cur.get('total_deficits_count', 0)} deficits",
+                f"- **Simulated Scenario:** Budget LKR {float(sim.get('budget_lkr') or 0):,.2f} | Spend LKR {float(sim.get('allocated_cost_lkr') or 0):,.2f} | Fulfilled {sim.get('fulfilled_skus_count', 0)}/{sim.get('total_deficits_count', 0)} deficits",
+                f"- **Net Impact:** Spend delta LKR {float(deltas.get('spend_delta_lkr') or 0):+,.2f} | Additional SKUs fulfilled: {deltas.get('additional_skus_fulfilled', 0)}",
+            ]
+            if data.get("newly_fulfilled_skus"):
+                lines.append("- **Newly Fulfilled SKUs:** " + ", ".join(data["newly_fulfilled_skus"]))
+            if data.get("risks"):
+                lines.append("- **Risks:** " + "; ".join(data["risks"]))
+            return "\n".join(lines)
+        if etype == "inventory_valuation" and isinstance(data, dict) and isinstance(data.get("value"), dict):
+            v = data["value"]
+            return (
+                f"**{data.get('metric', 'Inventory Valuation')}:**\n"
+                f"- **Cost Valuation:** LKR {float(v.get('cost_valuation_lkr') or 0):,.2f} across {v.get('total_units', 0)} units ({v.get('total_skus', 0)} SKUs)\n"
+                f"- **Retail Valuation:** LKR {float(v.get('retail_valuation_lkr') or 0):,.2f}\n"
+                f"- **Weekly COGS / Turnover:** LKR {float(v.get('weekly_cogs_lkr') or 0):,.2f} ({v.get('weekly_turnover_ratio', 0)}x weekly)\n"
+                f"- **Method:** {data.get('calculation_method')}"
+            )
+        if etype == "sales_velocity_ranking" and isinstance(data, dict):
+            is_slow = any(k in ql for k in ("slowest", "slow moving", "least selling"))
+            rows = (data.get("slowest_selling") if is_slow else data.get("fastest_selling")) or data.get("value") or []
+            if not rows:
+                return "No sales velocity records found in the store database."
+            heading = "Slowest-Selling Products" if is_slow else "Fastest-Selling Products"
+            lines = [f"**{heading} (Units Sold/Day — Top {min(6, len(rows))}):**"]
+            for r in rows[:6]:
+                lines.append(
+                    f"- **{r['product_name']} ({r['sku_id']})**: **{r['daily_velocity']} units/day** "
+                    f"({r['total_units_sold']} units sold, {r['current_stock']} in stock)"
+                )
+            return "\n".join(lines)
+        if etype == "inventory_health" and isinstance(data, dict):
+            if any(k in ql for k in ("overstock", "excess", "tied up")):
+                over = data.get("overstock_items") or []
+                if not over:
+                    return "No overstocked or slow-moving products were detected in current store inventory."
+                total_tied = sum(float(o.get("tied_up_capital_lkr") or 0.0) for o in over)
+                lines = [f"**Overstocked Products ({len(over)} SKU(s), LKR {total_tied:,.2f} tied up):**"]
+                for o in over[:6]:
+                    lines.append(
+                        f"- **{o['product_name']} ({o['sku_id']})**: {o['current_stock']} units in stock "
+                        f"({o['days_of_supply']} days supply, +{o['excess_units']} excess). *{o['recommendation']}*"
+                    )
+                return "\n".join(lines)
+            deficits = data.get("deficits") or []
+            below = data.get("below_safety_stock") or []
+            rows = deficits or below
+            if not rows:
+                return f"All **{data.get('total_skus', 0)}** inventory SKUs are currently above minimum safety stock with no immediate deficits."
+            lines = [f"**Store Inventory Deficits & Reorder Needs ({len(rows)} SKU(s)):**"]
+            for d in rows[:6]:
+                if "units_needed" in d:
+                    lines.append(
+                        f"- **{d['product_name']} ({d['sku_id']})**: {d['current_stock']} in stock "
+                        f"(safety {d['min_safety_stock']}, {d['days_left']}d left) — need **{d['units_needed']} units** [{d['urgency']}]"
+                    )
+                else:
+                    lines.append(
+                        f"- **{d['product_name']} ({d['sku_id']})**: {d['current_stock']} in stock "
+                        f"(safety {d['min_safety_stock']}, shortfall {d['shortfall']} units)"
+                    )
+            return "\n".join(lines)
+        if etype == "expiry_alerts":
+            if status == "NOT_FOUND" or not data:
+                return "All inventory items are currently within safe shelf-life dates with no immediate expiry alerts."
+            if isinstance(data, list):
+                lines = [f"**Expiry & Waste Risk Alerts ({len(data)} SKU(s)):**"]
+                for e in data[:6]:
+                    lines.append(
+                        f"- **{e['product_name']} ({e['sku_id']})**: {e['agent_recommendation']} "
+                        f"(*{e['promotional_bundle']}*)"
+                    )
+                lines.append("\nWould you like me to help clear these with a customer WhatsApp promo or hold back fresh restocking?")
+                return "\n".join(lines)
+        if etype in ("top_revenue_products", "declining_demand", "poor_profitability") and isinstance(data, dict):
+            rows = data.get("value") or []
+            if not rows:
+                return f"**{data.get('metric')}:** No matching products found in current store records."
+            lines = [f"**{data.get('metric')} ({len(rows)} SKU(s)):**"]
+            for r in rows[:6]:
+                if "weekly_revenue_lkr" in r:
+                    lines.append(f"- **{r['product_name']} ({r['sku_id']})**: LKR {float(r['weekly_revenue_lkr']):,.2f}/wk ({r['daily_velocity']} units/day)")
+                elif "wow_change_pct" in r:
+                    lines.append(f"- **{r['product_name']} ({r['sku_id']})**: {r['wow_change_pct']}% WoW ({r.get('trend_direction')})")
+                elif "profit_margin_pct" in r:
+                    lines.append(f"- **{r['product_name']} ({r['sku_id']})**: {r['profit_margin_pct']}% margin — {r.get('agent_pricing_advice', '')}")
+            return "\n".join(lines)
+        if etype == "abc_classification" and isinstance(data, list) and data:
+            lines = [f"**ABC Inventory Classification ({len(data)} SKUs):**"]
+            for r in data[:8]:
+                lines.append(
+                    f"- **Class {r['abc_class']} | {r['product_name']} ({r['sku_id']})**: "
+                    f"LKR {float(r['weekly_revenue_lkr']):,.2f}/wk ({r['revenue_share_pct']}% share)"
+                )
+            return "\n".join(lines)
+        if etype == "demand_trends" and isinstance(data, list) and data:
+            inc = [t for t in data if t.get("trend_direction") == "INCREASING"]
+            picks = (inc or data)[:5]
+            lines = ["**Demand Trends & 7d/30d Forecasts:**"]
+            for t in picks:
+                lines.append(
+                    f"- **{t['product_name']} ({t['sku_id']})**: {t['agent_insight']} "
+                    f"(7d: {t['forecast_7d_units']} units | 30d: {t['forecast_30d_units']} units)"
+                )
+            return "\n".join(lines)
+        if etype == "profitability" and isinstance(data, list) and data:
+            low_p = [p for p in data if p.get("is_low_profitability")]
+            lines = [f"**Profitability & Margin Analysis ({len(low_p)} low-margin SKU(s) <10%):**"]
+            for p in (low_p or data)[:6]:
+                lines.append(f"- **{p['product_name']} ({p['sku_id']})**: {p['profit_margin_pct']}% margin — {p.get('agent_pricing_advice', '')}")
+            if low_p:
+                lines.append("\nWould you like to review target 15% selling prices or check cheaper suppliers for these items?")
+            return "\n".join(lines)
+        if etype == "product_context" and isinstance(data, dict):
+            prod = data.get("product") or {}
+            inv = data.get("inventory") or {}
+            quotes = data.get("supplier_quotes") or []
+            sku = prod.get("sku_id") or inv.get("sku_id") or ""
+            pname = prod.get("product_name") or inv.get("product_name") or sku
+            lines = [
+                f"**{pname} ({sku}):**",
+                f"- **Stock:** {inv.get('current_stock', 0)} units (min safety: {inv.get('min_safety_stock', 0)}, status: `{data.get('inventory_status', 'FOUND')}`)",
+                f"- **Pricing:** Unit cost LKR {float(inv.get('unit_cost_lkr') or 0):,.2f} | Selling price LKR {float(inv.get('selling_price_lkr') or 0):,.2f}",
+            ]
+            if quotes:
+                in_stk = [q for q in quotes if q.get("in_stock", True)]
+                q_desc = ", ".join(
+                    f"{q.get('supplier_name')} (LKR {float(q.get('unit_price_lkr') or 0):,.2f}, {'in stock' if q.get('in_stock', True) else 'OUT OF STOCK'})"
+                    for q in quotes[:4]
+                )
+                lines.append(f"- **Suppliers ({len(in_stk)}/{len(quotes)} in stock):** {q_desc}")
+            return "\n".join(lines)
+        if etype in ("supplier_quotes", "supplier_availability") and isinstance(data, list) and data:
+            lines = [f"**Supplier Options ({len(data)} quote(s)):**"]
+            for q in data[:6]:
+                stk = "In stock" if q.get("in_stock", True) else "OUT OF STOCK"
+                lines.append(
+                    f"- **{q.get('supplier_name')} ({q.get('supplier_id')})** for {q.get('sku_id')}: "
+                    f"LKR {float(q.get('unit_price_lkr') or 0):,.2f}/unit, MOQ {q.get('moq', 1)} ({stk})"
+                )
+            return "\n".join(lines)
+        if etype == "supplier" and isinstance(data, list) and data:
+            lines = [f"**Store Suppliers ({len(data)}):**"]
+            for s in data[:8]:
+                lines.append(
+                    f"- **{s.get('supplier_name')} ({s.get('supplier_id')})**: "
+                    f"Lead time {s.get('lead_time_days', 1)}d, reliability {s.get('reliability_score', 1.0)}"
+                )
+            return "\n".join(lines)
+        if etype == "supplier_policies" and isinstance(data, list) and data:
+            lines = [f"**Supplier Policies & Terms ({len(data)} match(es)):**"]
+            for doc in data[:4]:
+                lines.append(f"- **{doc.get('supplier_id', 'SUPPLIER')}**: {doc.get('content', '')}")
+            return "\n".join(lines)
+        if etype == "supplier_catalog" and isinstance(data, dict):
+            sup = data.get("supplier") or {}
+            items = data.get("items") or []
+            lines = [f"**{sup.get('supplier_name', 'Supplier')} ({sup.get('supplier_id', '')}) Catalog ({len(items)} item(s)):**"]
+            for it in items[:8]:
+                stk = "In stock" if it.get("in_stock", True) else "OUT OF STOCK"
+                lines.append(f"- **{it.get('product_name') or it.get('sku_id')} ({it.get('sku_id')})**: LKR {float(it.get('unit_price_lkr') or 0):,.2f}/unit, MOQ {it.get('moq', 1)} ({stk})")
+            return "\n".join(lines)
+        if etype == "procurement_performance" and isinstance(data, dict):
+            return (
+                f"**Procurement Performance:**\n"
+                f"- **Total Purchase Orders:** {data.get('total_orders', 0)} "
+                f"(Approved: {data.get('approved_orders', 0)}, Received: {data.get('received_orders', 0)})\n"
+                f"- **Total Spent:** LKR {float(data.get('total_spent_lkr') or 0):,.2f}\n"
+                f"- **Feedback Outcomes Recorded:** {data.get('feedback_outcomes_recorded', 0)}"
+            )
+        if etype == "purchase_order" and isinstance(data, list):
+            if not data:
+                if any(
+                    k in ql
+                    for k in (
+                        "budget",
+                        "concentrat",
+                        "dominat",
+                        "recommend",
+                        "unlock",
+                        "shortfall",
+                        "almost all",
+                        "not in",
+                        "missing",
+                        "skipped",
+                        "why",
+                        "shopping list",
+                    )
+                ):
+                    continue
+                return "No purchase orders have been created yet for this store."
+            lines = [f"**Purchase Orders ({len(data)}):**"]
+            for po in data[:6]:
+                lines.append(
+                    f"- **{po.get('po_id')}** [{po.get('status')}]: "
+                    f"LKR {float(po.get('total_spent_lkr') or 0):,.2f} ({po.get('created_at', '')})"
+                )
+            return "\n".join(lines)
+        if etype == "business_preferences" and isinstance(data, list):
+            if not data:
+                return "No saved business preferences yet. You can save supplier or budget preferences in Store Settings or via chat."
+            lines = [f"**Saved Business Preferences ({len(data)}):**"]
+            for p in data[:8]:
+                lines.append(f"- **{p['pref_key']}** ({p['category']}): {p['pref_value']}")
+            return "\n".join(lines)
+    return None
+
+
+def _deterministic_copilot_reply(
+    message: str,
+    state: Dict[str, Any],
+    tool_results: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     """
     Grounded rule-based conversational response when GEMINI_API_KEY is not set or offline.
-    Uses exact numbers from the current RestockState.
+    Uses exact numbers from the current RestockState and deterministic tool results.
     """
     q = message.lower().strip()
+    if (
+        "budget_lkr" in state
+        and state.get("expiry_alerts") == []
+        and any(k in q for k in ("expir", "waste", "discount", "spoil", "bundle"))
+    ):
+        return "All inventory items are currently within safe shelf-life dates with no immediate expiry alerts."
+    structured = _format_tool_results_summary(tool_results, message=message)
+    if structured:
+        return structured
     budget = state.get("budget_lkr", 30000.0)
     spent = state.get("total_allocated_cost", 0.0)
     deficits = state.get("deficits", [])
@@ -876,6 +1259,7 @@ def chat_with_stockwise_agent(
     strict_offline_mode: bool = False,
     store_id: str = "default_store",
     confirmed_write: bool = False,
+    session_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Conversational AI Copilot endpoint grounded on the store's live RestockState
@@ -897,12 +1281,14 @@ def chat_with_stockwise_agent(
         history=history,
         strict_offline_mode=strict_offline_mode,
         confirmed_write=confirmed_write,
+        session_context=session_context,
     )
     tools_executed: List[Dict[str, Any]] = list(routing.get("tools_executed") or [])
     is_safe = bool(routing.get("is_safe", True))
     cleaned_or_err = routing.get("cleaned_message") or routing.get("guardrail_error") or ""
     intent = routing.get("intent", "general_business")
     tool_results: List[Dict[str, Any]] = list(routing.get("tool_results") or [])
+    evidence_panel, ui_payload = _build_evidence_and_ui_payload(routing, state)
 
     if not is_safe:
         local_usage = build_model_usage(provider="Local Guardrail", model=None)
@@ -1014,7 +1400,7 @@ def chat_with_stockwise_agent(
             detail_fn=lambda: "Grounded response synthesized locally (0 cloud bytes)",
             collector=tools_executed,
         ):
-            offline_reply = _deterministic_copilot_reply(cleaned_or_err, state)
+            offline_reply = _deterministic_copilot_reply(cleaned_or_err, state, tool_results=tool_results)
         local_usage = build_model_usage(provider="Local Deterministic", model=None)
         emit_execution_event("model_usage", extra=local_usage)
         return {
@@ -1033,8 +1419,73 @@ def chat_with_stockwise_agent(
             "model_usage": local_usage,
             "tools_executed": tools_executed,
             "intent": intent,
+            "intent_classification": routing.get("intent_classification"),
+            "supervisor_branch": routing.get("supervisor_branch"),
+            "session_context": routing.get("session_context"),
+            "evidence_panel": evidence_panel,
+            "ui_payload": ui_payload,
             "tool_results": tool_results,
         }
+
+    # Phase 1: Zero-token local fast-path for simple factual lookups without reasoning cues
+    has_fast_entity = any(
+        isinstance(tr, dict)
+        and tr.get("status") == "FOUND"
+        and (
+            tr.get("entity_type") in _FAST_PATH_ENTITY_TYPES
+            or (tr.get("entity_type") == "purchase_order" and isinstance(tr.get("data"), list) and bool(tr.get("data")))
+        )
+        for tr in (tool_results or [])
+    )
+    if intent != "causal_reasoning" and has_fast_entity and not _REASONING_CUE_RE.search(cleaned_or_err):
+        fast_reply = _format_tool_results_summary(tool_results, message=cleaned_or_err)
+        if fast_reply:
+            local_usage = build_model_usage(provider="Local Deterministic", model=None)
+            emit_execution_event("model_usage", extra=local_usage)
+            return {
+                "reply": fast_reply,
+                "guardrail_triggered": False,
+                "mode": "Local Deterministic Fast-Path",
+                "privacy_mode": "LOCAL_DETERMINISTIC",
+                "masked_prompt_preview": "[LOCAL FAST-PATH: 0 bytes sent to cloud LLM]",
+                "provider": "Local Deterministic",
+                "model_name": None,
+                "is_live": False,
+                "model_usage": local_usage,
+                "tools_executed": tools_executed,
+                "intent": intent,
+                "intent_classification": routing.get("intent_classification"),
+                "supervisor_branch": routing.get("supervisor_branch"),
+                "session_context": routing.get("session_context"),
+                "evidence_panel": evidence_panel,
+                "ui_payload": ui_payload,
+                "tool_results": tool_results,
+            }
+
+    # Phase 5: Snapshot-keyed local response cache for repeated online queries
+    cache_key = (
+        store_id,
+        intent,
+        re.sub(r"\s+", " ", cleaned_or_err.lower()).strip(),
+        round(float(state.get("total_allocated_cost") or 0.0), 2),
+        len(state.get("deficits") or []),
+        len(state.get("expiry_alerts") or []),
+        len(state.get("optimized_items") or []),
+        len(tool_results or []),
+        bool(history),
+        api_key,
+        getattr(sys.modules.get("google.genai"), "Client", None),
+    )
+    if cache_key in _CHAT_RESPONSE_CACHE:
+        _CHAT_RESPONSE_CACHE.move_to_end(cache_key)
+        cached = dict(_CHAT_RESPONSE_CACHE[cache_key])
+        cache_usage = build_model_usage(provider="Local Cache", model=None)
+        emit_execution_event("model_usage", extra=cache_usage)
+        cached["mode"] = "Cached Copilot Response (0 tokens)"
+        cached["is_live"] = False
+        cached["model_usage"] = cache_usage
+        cached["tools_executed"] = tools_executed
+        return cached
 
     with track_tool_step(
         dom_step_id,
@@ -1054,40 +1505,56 @@ def chat_with_stockwise_agent(
         detail_fn=lambda: f"Tokenized {len(fwd_map)} entity identifier(s)",
         collector=tools_executed,
     ):
-        masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state)
+        query_skus = [s for s in [routing.get("extracted_sku"), (routing.get("session_context") or {}).get("selected_product")] if s]
+        masked_summary, fwd_map, rev_map = PrivacyShield.mask_state_for_llm(state, query_skus=query_skus or None)
         masked_message = _escape_prompt_data(PrivacyShield.mask_text(cleaned_or_err, fwd_map))
 
-        compact_tools: List[Dict[str, Any]] = []
-        for tr in (tool_results or [])[:2]:
-            if isinstance(tr, dict):
-                compact_tools.append({
-                    k: v for k, v in tr.items()
-                    if v not in (None, [], {}, "") and k not in ("candidates", "last_updated")
-                })
+        # Inject resolved ITEM_XX hint for 1-word/typo references that PrivacyShield.mask_text skips
+        resolved_hints: List[str] = []
+        sess_ctx = routing.get("session_context") or {}
+        for tr in tool_results or []:
+            if isinstance(tr, dict) and tr.get("entity_type") == "product_context" and isinstance(tr.get("data"), dict):
+                p_obj = tr["data"].get("product") or {}
+                for cand in (p_obj.get("product_name"), p_obj.get("sku_id")):
+                    tok = fwd_map.get(str(cand or ""))
+                    if tok and tok not in masked_message and tok not in resolved_hints:
+                        resolved_hints.append(tok)
+        if not resolved_hints and sess_ctx.get("selected_product"):
+            tok = fwd_map.get(str(sess_ctx["selected_product"]))
+            if tok and tok not in masked_message:
+                resolved_hints.append(tok)
+        if resolved_hints:
+            masked_message = f"{masked_message} [Resolved item: {', '.join(resolved_hints)}]"
+
         masked_tool_results = _escape_prompt_data(
-            PrivacyShield.mask_text(json.dumps(compact_tools, separators=(",", ":"), default=str), fwd_map)
-        ) if compact_tools else ""
+            PrivacyShield.sanitize_tool_results(tool_results or [], fwd_map)
+        ) if tool_results else ""
 
         history_lines = []
         if history:
-            for h in history[-4:]:
+            hist_window = history[-4:] if (len(cleaned_or_err.split()) < 6 or _FOLLOWUP_CUE_RE.search(cleaned_or_err)) else history[-2:]
+            for h in hist_window:
                 role = h.get("role")
                 role_label = "Shop Owner" if role == "user" else "StockWise AI"
                 raw_hist = str(h.get("content", ""))
-                if role != "user" and len(raw_hist) > 220:
-                    raw_hist = raw_hist[:217] + "..."
+                if role != "user" and len(raw_hist) > 160:
+                    raw_hist = raw_hist[:157] + "..."
                 masked_hist = _escape_prompt_data(PrivacyShield.mask_text(raw_hist, fwd_map))
                 history_lines.append(f"{role_label}: {masked_hist}")
-        history_block = "\n".join(history_lines) if history_lines else "None yet."
+        history_section = (
+            f"\n<conversation_history>\n{chr(10).join(history_lines)}\n</conversation_history>\n"
+            if history_lines
+            else ""
+        )
 
     ql_msg = cleaned_or_err.lower()
     _INTENT_SLICES: Dict[str, tuple[str, ...]] = {
         "inventory_query": (
             ("expiry_alerts",)
             if any(k in ql_msg for k in ("expir", "waste", "discount", "spoil", "bundle"))
-            else ("deficits", "overstock", "expiry_alerts")
+            else ("deficits", "allocated_items", "overstock", "expiry_alerts")
         ),
-        "supplier_discovery": ("allocated_items", "supplier_options", "unallocated_deficits"),
+        "supplier_discovery": ("allocated_items", "supplier_options", "unallocated_deficits", "deficits"),
         "procurement_request": (
             "budget_utilization_pct",
             "allocated_items",
@@ -1096,8 +1563,11 @@ def chat_with_stockwise_agent(
             "budget_guidance",
             "supplier_options",
         ),
-        "sales_analysis": ("demand_trends", "overstock", "profitability"),
+        "sales_analysis": ("demand_trends", "overstock", "profitability", "deficits"),
         "product_discovery": ("allocated_items", "deficits", "expiry_alerts"),
+        "what_if_simulation": ("budget_guidance",),
+        "business_preferences": (),
+        "causal_reasoning": ("budget_utilization_pct", "deficits", "overstock", "profitability", "expiry_alerts", "supplier_options"),
         "general_business": ("budget_utilization_pct", "allocated_items", "deficits", "expiry_alerts", "supplier_options"),
     }
     _SLICE_LABELS = {
@@ -1118,7 +1588,7 @@ def chat_with_stockwise_agent(
         val = masked_summary.get(k)
         if val in (None, [], {}):
             continue
-        encoded = val if isinstance(val, str) else json.dumps(val, separators=(",", ":"), default=str)
+        encoded = _encode_slice_compact(val, k)
         shop_data_lines.append(f"- {_SLICE_LABELS[k]}: {encoded}")
     if masked_tool_results:
         shop_data_lines.append(f"- Dynamic Tool Lookup ({intent}): {masked_tool_results}")
@@ -1168,21 +1638,34 @@ RULES:
 - For omitted deficits, cite the exact reason from Unallocated Deficits with Supplier Options and Budget Guidance.
 - For expiry/discount questions, use ONLY Expiry & Waste Alerts (`current_stock`, `at_risk_units`, `days_to_expiry`, `recommended_discount_pct`, `alert_level`); focus on items expiring soon and their recommended discounts, never substitute Overstocked Items excess_units or Deficits for expiring units, and never invent a discount or LKR figure not in Expiry & Waste Alerts.
 - Answer only the asked item/supplier. Keep direct factual "which/why" lookups concise without trailing conversational filler; on open-ended actionable requests (clearance planning, skipped PO re-planning, low margins), end with one short follow-up question tied to a real StockWise action.
-- Preserve anonymized tokens (ITEM_01, SUPPLIER_A) verbatim.
+- Preserve anonymized tokens (ITEM_01, SUPPLIER_A) verbatim; use each item's `category` for retail context (e.g. Dairy is perishable).
+- Demand Trends forecasts are privacy ranges (`forecast_7d_units_range`, e.g. "11-25") and `wow_change_pct` is rounded to 5%; quote them as ranges/approximations, never invent exact unit counts.
+- When `cross_domain_insights` is present, explain how inventory, demand, margin, supplier stock, and budget constraints influence one another before recommending ranked actions.
 
 FORMAT:
 - Start with a 1-2 sentence headline, then 2-4 short bullets (`- **ITEM_XX**: metric`) when helpful.
 - Do NOT append generic `Next step:` bullets. Keep total reply under 160 words unless asked for a full breakdown.
 </instructions>"""
 
+    session_lines: List[str] = []
+    if sess_ctx.get("selected_product"):
+        masked_sel = _escape_prompt_data(PrivacyShield.mask_text(str(sess_ctx["selected_product"]), fwd_map))
+        session_lines.append(f"- Selected Product: {masked_sel}")
+    if sess_ctx.get("last_analyzed_products"):
+        masked_prods = [
+            _escape_prompt_data(PrivacyShield.mask_text(str(p.get("sku_id") or p.get("product_name") or ""), fwd_map))
+            for p in sess_ctx["last_analyzed_products"][:5]
+            if isinstance(p, dict)
+        ]
+        masked_prods = [x for x in masked_prods if x]
+        if masked_prods:
+            session_lines.append(f"- Recently Analyzed Items: {', '.join(masked_prods)}")
+    session_block = f"\n<session_context>\n{chr(10).join(session_lines)}\n</session_context>\n" if session_lines else ""
+
     user_prompt = f"""{example_block}<shop_data>
 {shop_data_block}
 </shop_data>
-
-<conversation_history>
-{history_block}
-</conversation_history>
-
+{session_block}{history_section}
 <merchant_message>
 {masked_message}
 </merchant_message>"""
@@ -1191,19 +1674,32 @@ FORMAT:
 
     def _call_chat_llm():
         from google import genai
-        from google.genai import types
+        try:
+            from google.genai import types as genai_types
+        except Exception:
+            genai_types = None
 
         client = genai.Client(api_key=api_key)
         last_err: Optional[Exception] = None
         for idx, candidate_model in enumerate(_candidate_gemini_models(model_name)):
             try:
-                try:
-                    res = client.models.generate_content(
-                        model=candidate_model,
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(system_instruction=system_instructions),
-                    )
-                except TypeError:
+                if genai_types is not None and hasattr(genai_types, "GenerateContentConfig"):
+                    try:
+                        cfg_kw: Dict[str, Any] = {
+                            "system_instruction": system_instructions,
+                            "temperature": 0.2,
+                        }
+                        thinking_cls = getattr(genai_types, "ThinkingConfig", None)
+                        if thinking_cls is not None and intent != "causal_reasoning":
+                            cfg_kw["thinking_config"] = thinking_cls(thinking_budget=0)
+                        res = client.models.generate_content(
+                            model=candidate_model,
+                            contents=user_prompt,
+                            config=genai_types.GenerateContentConfig(**cfg_kw),
+                        )
+                    except TypeError:
+                        res = client.models.generate_content(model=candidate_model, contents=context_prompt)
+                else:
                     res = client.models.generate_content(model=candidate_model, contents=context_prompt)
                 usage = extract_genai_usage(res, provider="Google Gemini", model=candidate_model)
                 _record_live_observation(
@@ -1245,7 +1741,7 @@ FORMAT:
             reply_text = PrivacyShield.unmask_text(raw_reply, rev_map)
 
         emit_execution_event("model_usage", extra=usage)
-        return {
+        live_resp = {
             "reply": reply_text,
             "guardrail_triggered": False,
             "mode": f"Google Gemini ({active_model})",
@@ -1257,8 +1753,17 @@ FORMAT:
             "model_usage": usage,
             "tools_executed": tools_executed,
             "intent": intent,
+            "intent_classification": routing.get("intent_classification"),
+            "supervisor_branch": routing.get("supervisor_branch"),
+            "session_context": routing.get("session_context"),
+            "evidence_panel": evidence_panel,
+            "ui_payload": ui_payload,
             "tool_results": tool_results,
         }
+        _CHAT_RESPONSE_CACHE[cache_key] = dict(live_resp)
+        if len(_CHAT_RESPONSE_CACHE) > _CHAT_CACHE_MAX:
+            _CHAT_RESPONSE_CACHE.popitem(last=False)
+        return live_resp
     except Exception:
         _GEMINI_COOLDOWN_UNTIL = time.time() + 30.0
         _record_live_observation("degraded", model_name, "Gemini chat call failed; local fallback active")
@@ -1270,7 +1775,7 @@ FORMAT:
             detail_fn=lambda: "Answered via local fallback (0 tokens)",
             collector=tools_executed,
         ):
-            fallback_reply = _deterministic_copilot_reply(cleaned_or_err, state)
+            fallback_reply = _deterministic_copilot_reply(cleaned_or_err, state, tool_results=tool_results)
         local_usage = build_model_usage(provider="Local Deterministic", model=None)
         emit_execution_event("model_usage", extra=local_usage)
         return {
@@ -1285,6 +1790,11 @@ FORMAT:
             "model_usage": local_usage,
             "tools_executed": tools_executed,
             "intent": intent,
+            "intent_classification": routing.get("intent_classification"),
+            "supervisor_branch": routing.get("supervisor_branch"),
+            "session_context": routing.get("session_context"),
+            "evidence_panel": evidence_panel,
+            "ui_payload": ui_payload,
             "tool_results": tool_results,
         }
     finally:

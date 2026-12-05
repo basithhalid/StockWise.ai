@@ -4,8 +4,18 @@ Zero-Trust Privacy Shield: masks store product names, supplier identities, exact
 and PII before any payload leaves the device to a cloud LLM, then re-hydrates locally.
 """
 
+import json
 import re
-from typing import Dict, Any, Tuple, List
+from typing import Dict, Any, Tuple, List, Optional
+
+_SENSITIVE_TOOL_FIELDS = frozenset({
+    "unit_cost_lkr", "selling_price_lkr", "unit_price_lkr", "unit_profit_lkr",
+    "weekly_profit_contribution_lkr", "recommended_selling_price_lkr",
+    "profit_after_5pct_discount_lkr", "estimated_cost_lkr", "estimated_loss_lkr",
+    "tied_up_capital_lkr", "weekly_revenue_lkr", "total_revenue_lkr",
+    "cost_valuation_lkr", "retail_valuation_lkr", "weekly_cogs_lkr",
+    "impact_score", "total_overstock_capital_lkr",
+})
 
 
 _STATE_COLLECTION_KEYS = (
@@ -16,6 +26,32 @@ _STATE_COLLECTION_KEYS = (
     "demand_trends",
     "profitability_report",
 )
+
+
+def _bucket_units(value: Any) -> Any:
+    """Generalizes a sales-volume figure into a coarse range so exact demand profiles cannot fingerprint a store."""
+    if value is None or isinstance(value, bool):
+        return value
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return value
+    if n <= 0:
+        return "0"
+    for hi, label in ((10, "1-10"), (25, "11-25"), (50, "26-50"), (100, "51-100"), (250, "101-250")):
+        if n <= hi:
+            return label
+    return "250+"
+
+
+def _round_pct(value: Any, step: float = 5.0) -> Any:
+    """Rounds a percentage to the nearest step (default 5%) to blur exact week-over-week movements."""
+    if value is None or isinstance(value, bool):
+        return value
+    try:
+        return round(float(value) / step) * step
+    except (TypeError, ValueError):
+        return value
 
 
 class PrivacyShield:
@@ -180,8 +216,49 @@ class PrivacyShield:
         return restored
 
     @staticmethod
-    def mask_state_for_llm(state: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, str]]:
+    def sanitize_tool_results(
+        tool_results: List[Dict[str, Any]],
+        forward_map: Dict[str, str],
+    ) -> str:
+        """Strips per-item prices/costs/PII and masks entity names in tool_results for cloud LLM."""
+        def _scrub(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {
+                    k: _scrub(v)
+                    for k, v in obj.items()
+                    if k not in _SENSITIVE_TOOL_FIELDS and k not in ("candidates", "last_updated") and v not in (None, [], {}, "")
+                }
+            if isinstance(obj, list):
+                return [_scrub(x) for x in obj[:10]]
+            return obj
+
+        cleaned = [c for c in (_scrub(tr) for tr in (tool_results or [])[:3] if isinstance(tr, dict)) if c]
+        if not cleaned:
+            return ""
+        return PrivacyShield.mask_text(json.dumps(cleaned, separators=(",", ":"), default=str), forward_map)
+
+    @staticmethod
+    def mask_state_for_llm(
+        state: Dict[str, Any],
+        query_skus: Optional[List[str]] = None,
+        query_categories: Optional[List[str]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, str]]:
         """Produces a commercial-identity-free, cash-minimized state summary for cloud LLMs."""
+        q_skus = {str(s).strip().upper() for s in (query_skus or []) if s}
+        q_cats = {str(c).strip().lower() for c in (query_categories or []) if c}
+
+        def _scoped_slice(records: List[Dict[str, Any]], limit: int = 15) -> List[Dict[str, Any]]:
+            if not records or (not q_skus and not q_cats):
+                return records[:limit]
+            prioritized = sorted(
+                records,
+                key=lambda r: (
+                    0 if str(r.get("sku_id") or "").upper() in q_skus else 1,
+                    0 if str(r.get("category") or "").lower() in q_cats else 1,
+                ),
+            )
+            return prioritized[:limit]
+
         fwd, rev = PrivacyShield.build_token_map(state)
 
         sku_token_map: Dict[str, str] = {}
@@ -212,9 +289,23 @@ class PrivacyShield:
         spent = float(state.get("total_allocated_cost", 0.0) or 0.0)
         util_pct = round((spent / budget) * 100.0, 1) if budget > 0 else 0.0
 
+        sku_meta_map: Dict[str, Dict[str, Any]] = {}
+        for rec in (state.get("inventory_records") or []):
+            r_sku = str(rec.get("sku_id") or "")
+            if r_sku:
+                sku_meta_map[r_sku] = rec
+
+        def _meta_val(entry: Dict[str, Any], key: str) -> Any:
+            val = entry.get(key)
+            if val is not None:
+                return val
+            r_sku = str(entry.get("sku_id") or "")
+            return sku_meta_map.get(r_sku, {}).get(key)
+
         masked_items = [
             {
                 "item": _item_token(i),
+                "category": _meta_val(i, "category"),
                 "supplier": (
                     fwd.get(str(i.get("supplier_name", "")))
                     or fwd.get(str(i.get("supplier_id", "")))
@@ -229,17 +320,21 @@ class PrivacyShield:
         masked_deficits = [
             {
                 "item": _item_token(d),
+                "category": _meta_val(d, "category"),
+                "current_stock": _meta_val(d, "current_stock"),
+                "min_safety_stock": _meta_val(d, "min_safety_stock"),
                 "days_left": d.get("days_left"),
                 "abc_tier": d.get("abc_tier"),
                 "urgency": d.get("urgency"),
                 "units_needed": d.get("units_needed"),
             }
-            for d in (state.get("deficits") or [])[:8]
+            for d in _scoped_slice(state.get("deficits") or [], 15)
         ]
 
         masked_expiry = [
             {
                 "item": _item_token(e),
+                "category": _meta_val(e, "category"),
                 "current_stock": e.get("current_stock"),
                 "at_risk_units": e.get("at_risk_units"),
                 "days_to_expiry": e.get("days_to_expiry"),
@@ -252,26 +347,30 @@ class PrivacyShield:
         masked_trends = [
             {
                 "item": _item_token(t),
-                "wow_change_pct": t.get("wow_change_pct"),
+                "category": _meta_val(t, "category"),
+                # Sales volumes are the store's demand fingerprint: send coarse ranges, not exact counts
+                "wow_change_pct": _round_pct(t.get("wow_change_pct")),
                 "trend_direction": t.get("trend_direction"),
-                "forecast_7d_units": t.get("forecast_7d_units"),
-                "forecast_30d_units": t.get("forecast_30d_units"),
+                "forecast_7d_units_range": _bucket_units(t.get("forecast_7d_units")),
+                "forecast_30d_units_range": _bucket_units(t.get("forecast_30d_units")),
             }
-            for t in (state.get("demand_trends") or [])[:8]
+            for t in _scoped_slice(state.get("demand_trends") or [], 15)
         ]
 
         masked_profit = [
             {
                 "item": _item_token(p),
+                "category": _meta_val(p, "category"),
                 "profit_margin_pct": p.get("profit_margin_pct"),
                 "is_low_profitability": p.get("is_low_profitability"),
             }
-            for p in (state.get("profitability_report") or [])[:8]
+            for p in _scoped_slice(state.get("profitability_report") or [], 15)
         ]
 
         masked_overstock = [
             {
                 "item": _item_token(o),
+                "category": _meta_val(o, "category"),
                 "days_of_supply": o.get("days_of_supply"),
                 "excess_units": o.get("excess_units"),
             }
@@ -281,7 +380,7 @@ class PrivacyShield:
         # Build masked per-item supplier availability (zero rupee prices exposed)
         target_skus = {
             str(entry.get("sku_id"))
-            for entry in ((state.get("deficits") or [])[:8] + (state.get("optimized_items") or []))
+            for entry in ((state.get("deficits") or [])[:15] + (state.get("optimized_items") or []))
             if entry.get("sku_id")
         }
         supplier_options_by_item: Dict[str, List[Dict[str, Any]]] = {}
@@ -324,7 +423,7 @@ class PrivacyShield:
         }
 
         unallocated_deficits = []
-        for d in (state.get("deficits") or [])[:8]:
+        for d in _scoped_slice(state.get("deficits") or [], 15):
             d_sku = str(d.get("sku_id") or "")
             if not d_sku or d_sku in allocated_skus:
                 continue
@@ -350,6 +449,9 @@ class PrivacyShield:
 
             unallocated_deficits.append({
                 "item": _item_token(d),
+                "category": _meta_val(d, "category"),
+                "current_stock": cur_stk,
+                "min_safety_stock": min_safe,
                 "days_left": d.get("days_left"),
                 "urgency": d.get("urgency"),
                 "units_needed": d.get("units_needed"),

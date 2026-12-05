@@ -144,3 +144,84 @@ def test_copilot_prompt_forbids_mixing_overstock_units_into_expiry_advice():
     assert ("'at_risk_units': 1" in prompt or '"at_risk_units":1' in prompt)
     assert "never substitute Overstocked Items excess_units" in prompt
     assert "never invent a discount" in prompt
+
+
+def test_privacy_shield_preserves_category_and_safety_thresholds_while_masking_names():
+    sample_state = {
+        "budget_lkr": 50000.0,
+        "total_allocated_cost": 25000.0,
+        "inventory_records": [
+            {
+                "sku_id": "SKU-001",
+                "product_name": "Anchor Full Cream Milk Powder 400g",
+                "category": "Dairy",
+                "current_stock": 2,
+                "min_safety_stock": 12,
+            }
+        ],
+        "optimized_items": [
+            {
+                "sku_id": "SKU-001",
+                "product_name": "Anchor Full Cream Milk Powder 400g",
+                "supplier_id": "SUP-01",
+                "supplier_name": "Kumara Wholesale Distributors",
+                "units_ordered": 10,
+                "moq": 5,
+            }
+        ],
+        "deficits": [
+            {
+                "sku_id": "SKU-001",
+                "product_name": "Anchor Full Cream Milk Powder 400g",
+                "current_stock": 2,
+                "min_safety_stock": 12,
+                "days_left": 1.0,
+                "abc_tier": "A",
+                "urgency": "CRITICAL",
+                "units_needed": 10,
+            }
+        ],
+    }
+
+    masked_summary, _, _ = PrivacyShield.mask_state_for_llm(sample_state)
+    serialized = str(masked_summary)
+
+    assert "Anchor Full Cream Milk Powder 400g" not in serialized
+    assert "Kumara Wholesale Distributors" not in serialized
+    assert "SKU-001" not in serialized
+
+    assert masked_summary["allocated_items"][0]["category"] == "Dairy"
+    deficit = masked_summary["deficits"][0]
+    assert deficit["category"] == "Dairy"
+    assert deficit["current_stock"] == 2
+    assert deficit["min_safety_stock"] == 12
+
+
+def test_privacy_shield_category_hints_and_demand_bucketing():
+    from src.agent.privacy import _bucket_units, _round_pct
+
+    assert [_bucket_units(v) for v in (0, 7, 18, 40, 80, 200, 999, None)] == [
+        "0", "1-10", "11-25", "26-50", "51-100", "101-250", "250+", None,
+    ]
+    assert _round_pct(13.4) == 15.0 and _round_pct(-12.0) == -10.0
+
+    state = {
+        "inventory_records": [{"sku_id": "SKU-009", "category": "Snacks"}],
+        "demand_trends": [{
+            "sku_id": "SKU-009", "product_name": "Maliban Gold Marie 300g",
+            "wow_change_pct": 23.7, "trend_direction": "INCREASING",
+            "forecast_7d_units": 37, "forecast_30d_units": 158,
+        }],
+        "expiry_alerts": [{"sku_id": "SKU-009", "product_name": "Maliban Gold Marie 300g", "current_stock": 6, "at_risk_units": 1}],
+    }
+    masked, _, _ = PrivacyShield.mask_state_for_llm(state)
+    trend = masked["demand_trends"][0]
+    assert trend["category"] == "Snacks"
+    assert trend["forecast_7d_units_range"] == "26-50"
+    assert trend["forecast_30d_units_range"] == "101-250"
+    assert trend["wow_change_pct"] == 25.0
+    assert "forecast_7d_units" not in trend and "37" not in str(trend) and "158" not in str(trend)
+    assert masked["expiry_alerts"][0]["category"] == "Snacks"
+    # Action-critical expiry figures stay exact for grounded clearance advice
+    assert masked["expiry_alerts"][0]["at_risk_units"] == 1
+    assert "Maliban" not in str(masked)

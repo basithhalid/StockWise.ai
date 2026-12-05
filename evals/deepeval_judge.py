@@ -15,6 +15,7 @@ from typing import Any, List, Optional, Tuple, Type
 from pydantic import BaseModel
 
 _FALLBACK_JUDGE_MODELS = (
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.6-flash",

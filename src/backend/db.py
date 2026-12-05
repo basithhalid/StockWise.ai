@@ -10,7 +10,7 @@ import numbers
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple
 
 DB_PATH = "stockwise.db"
@@ -285,6 +285,30 @@ def init_db(db_path: Optional[str] = None):
                            status TEXT NOT NULL,
                            details_json TEXT,
                            created_at TEXT NOT NULL
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS business_preferences
+                       (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           category TEXT NOT NULL DEFAULT 'general',
+                           pref_key TEXT NOT NULL,
+                           pref_value TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           UNIQUE(store_id, pref_key)
+                       );
+                       """)
+
+        cursor.execute("""
+                       CREATE TABLE IF NOT EXISTS copilot_sessions
+                       (
+                           store_id TEXT NOT NULL DEFAULT 'default_store',
+                           thread_id TEXT NOT NULL,
+                           session_context_json TEXT NOT NULL,
+                           updated_at TEXT NOT NULL,
+                           PRIMARY KEY (store_id, thread_id)
                        );
                        """)
 
@@ -1656,3 +1680,163 @@ def list_suppliers(
             (store_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def list_business_preferences(
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists saved store business preferences."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT pref_key, pref_value, category, updated_at, store_id
+            FROM business_preferences
+            WHERE store_id = ?
+            ORDER BY category ASC, pref_key ASC
+            """,
+            (store_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def upsert_business_preference(
+    pref_key: str,
+    pref_value: str,
+    *,
+    category: str = "general",
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Saves or updates a store business preference."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    key_clean = str(pref_key or "").strip().lower()[:80]
+    val_clean = str(pref_value or "").strip()[:300]
+    cat_clean = str(category or "general").strip().lower()[:40]
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO business_preferences (store_id, category, pref_key, pref_value, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(store_id, pref_key) DO UPDATE SET
+                category = excluded.category,
+                pref_value = excluded.pref_value,
+                updated_at = excluded.updated_at
+            """,
+            (store_id, cat_clean, key_clean, val_clean, now_iso),
+        )
+        conn.commit()
+    return {
+        "store_id": store_id,
+        "category": cat_clean,
+        "pref_key": key_clean,
+        "pref_value": val_clean,
+        "updated_at": now_iso,
+    }
+
+
+def delete_business_preference(
+    pref_key: str,
+    *,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> bool:
+    """Deletes a store business preference by key."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    key_clean = str(pref_key or "").strip().lower()
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        cur = conn.execute(
+            "DELETE FROM business_preferences WHERE store_id = ? AND pref_key = ?",
+            (store_id, key_clean),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_copilot_session(
+    thread_id: str,
+    *,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Loads persisted copilot session_context for a thread."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        row = conn.execute(
+            "SELECT session_context_json FROM copilot_sessions WHERE store_id = ? AND thread_id = ?",
+            (store_id, str(thread_id or "web_dashboard_session")),
+        ).fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        parsed = json.loads(row[0])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def upsert_copilot_session(
+    thread_id: str,
+    session_context: Dict[str, Any],
+    *,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> None:
+    """Persists copilot session_context to SQLite across server restarts."""
+    if not isinstance(session_context, dict) or not session_context:
+        return
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps(session_context, default=str)
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO copilot_sessions (store_id, thread_id, session_context_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(store_id, thread_id) DO UPDATE SET
+                session_context_json = excluded.session_context_json,
+                updated_at = excluded.updated_at
+            """,
+            (store_id, str(thread_id or "web_dashboard_session"), payload, now_iso),
+        )
+        conn.commit()
+
+
+def record_daily_sale(
+    sku_id: str,
+    units_sold: int,
+    *,
+    sale_date: Optional[str] = None,
+    store_id: str = DEFAULT_STORE_ID,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Upserts a daily POS sale into sales_records."""
+    resolved_path = _resolve_db_path(db_path)
+    init_db(resolved_path)
+    day_str = str(sale_date or datetime.now().strftime("%Y-%m-%d")).strip()[:10]
+    qty = max(1, int(units_sold))
+    sku = str(sku_id or "").strip()
+    with contextlib.closing(sqlite3.connect(resolved_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO sales_records (date, sku_id, units_sold, store_id)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(date, sku_id) DO UPDATE SET
+                units_sold = sales_records.units_sold + excluded.units_sold
+            """,
+            (day_str, sku, qty, store_id),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT date, sku_id, units_sold FROM sales_records WHERE date = ? AND sku_id = ?",
+            (day_str, sku),
+        ).fetchone()
+    return {"date": row[0], "sku_id": row[1], "units_sold": int(row[2])} if row else {"date": day_str, "sku_id": sku, "units_sold": qty}

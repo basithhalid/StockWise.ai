@@ -226,6 +226,73 @@ class InventoryService:
             confidence=1.0,
         )
 
+    def update_price(
+        self,
+        sku_id: str,
+        *,
+        new_price: float,
+        notes: Optional[str] = None,
+        actor: str = "merchant",
+    ) -> BusinessResult:
+        """Atomically updates selling_price_lkr for an inventory SKU and logs an audit entry."""
+        cleaned_sku = str(sku_id or "").strip()
+        if not cleaned_sku or isinstance(new_price, bool) or float(new_price) <= 0:
+            return BusinessResult(
+                status=BusinessStatus.VALIDATION_ERROR,
+                entity_type="inventory",
+                confidence=0.0,
+                message="sku_id and a positive new_price are required.",
+            )
+        target_price = round(float(new_price), 2)
+        resolved_path = db_mod._resolve_db_path(self.db_path)
+        db_mod.init_db(resolved_path)
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        with contextlib.closing(sqlite3.connect(resolved_path, timeout=10.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT sku_id, product_name, unit_cost_lkr, selling_price_lkr FROM inventory_items WHERE store_id = ? AND sku_id = ?",
+                (self.store_id, cleaned_sku),
+            ).fetchone()
+            if row is None:
+                return BusinessResult(
+                    status=BusinessStatus.NO_INVENTORY_RECORD,
+                    entity_type="inventory",
+                    confidence=0.0,
+                    message=f"No inventory record for '{cleaned_sku}' in store '{self.store_id}'.",
+                )
+            before_price = float(row["selling_price_lkr"] or 0.0)
+            conn.execute(
+                "UPDATE inventory_items SET selling_price_lkr = ?, updated_at = ? WHERE store_id = ? AND sku_id = ?",
+                (target_price, now_ts, self.store_id, cleaned_sku),
+            )
+            conn.commit()
+
+        db_mod.record_audit_log(
+            actor=actor,
+            action="UPDATE_PRICE",
+            entity_type="inventory",
+            entity_id=cleaned_sku,
+            status="SUCCESS",
+            details={"before_price_lkr": before_price, "after_price_lkr": target_price, "notes": notes or ""},
+            store_id=self.store_id,
+            db_path=resolved_path,
+        )
+        return BusinessResult(
+            status=BusinessStatus.FOUND,
+            entity_type="inventory",
+            data={
+                "sku_id": cleaned_sku,
+                "product_name": str(row["product_name"]),
+                "before_price_lkr": before_price,
+                "after_price_lkr": target_price,
+            },
+            source="database",
+            last_updated=now_ts,
+            confidence=1.0,
+            message=f"Updated **{row['product_name']} ({cleaned_sku})** selling price from LKR {before_price:,.2f} to **LKR {target_price:,.2f}**.",
+        )
+
     def _next_sku_id(self, cursor: sqlite3.Cursor) -> str:
         """Generates the next sequential SKU-XXX identifier not present in products or inventory_items."""
         existing = set()

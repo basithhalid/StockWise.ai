@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -57,6 +57,9 @@ from src.backend.db import (
     upsert_merchant_rule,
     list_merchant_rules,
     delete_merchant_rule,
+    get_copilot_session,
+    upsert_copilot_session,
+    record_daily_sale,
 )
 from src.backend.whatsapp_parser import parse_whatsapp_supplier_update, apply_supplier_updates
 from src.backend.po_generator import generate_expiry_promo_whatsapp
@@ -503,8 +506,23 @@ async def analyze_restock_stream(
     )
 
 
+def _require_owner_role(request: Request) -> None:
+    """Enforces optional API token and owner-only role checks on mutating endpoints."""
+    expected_token = os.getenv("STOCKWISE_API_TOKEN", "").strip()
+    if expected_token:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        api_key = (request.headers.get("x-api-key") or "").strip()
+        if bearer != expected_token and api_key != expected_token:
+            raise HTTPException(status_code=401, detail="Invalid or missing API token.")
+    role = (request.headers.get("x-stockwise-role") or "owner").strip().lower()
+    if role == "staff":
+        raise HTTPException(status_code=403, detail="Owner role required for this action.")
+
+
 @app.post("/api/decision")
-def process_human_decision(req: DecisionRequest):
+def process_human_decision(req: DecisionRequest, request: Request):
+    _require_owner_role(request)
     """
     Resumes the paused LangGraph thread from human_approval_gate:
     - If approved=True: routes to export_order_node and marks PO as APPROVED.
@@ -583,12 +601,17 @@ def chat_copilot_endpoint(req: ChatRequest):
     Conversational AI Copilot endpoint grounded on the store's live LangGraph RestockState.
     """
     state_values = _resolve_chat_state(req)
-    return chat_with_stockwise_agent(
+    persisted_ctx = get_copilot_session(req.thread_id)
+    res = chat_with_stockwise_agent(
         message=req.message,
         state=state_values,
         history=req.history,
         strict_offline_mode=req.strict_offline_mode,
+        session_context=persisted_ctx,
     )
+    if res.get("session_context"):
+        upsert_copilot_session(req.thread_id, res["session_context"])
+    return res
 
 
 @app.post("/api/chat/stream")
@@ -603,12 +626,16 @@ def chat_copilot_stream_endpoint(req: ChatRequest):
         try:
             with execution_scope(execution_id, event_q.put):
                 state_values = _resolve_chat_state(req)
+                persisted_ctx = get_copilot_session(req.thread_id)
                 result = chat_with_stockwise_agent(
                     message=req.message,
                     state=state_values,
                     history=req.history,
                     strict_offline_mode=req.strict_offline_mode,
+                    session_context=persisted_ctx,
                 )
+                if result.get("session_context"):
+                    upsert_copilot_session(req.thread_id, result["session_context"])
             event_q.put({
                 "event_type": "final_result",
                 "execution_id": execution_id,
@@ -645,6 +672,46 @@ def chat_copilot_stream_endpoint(req: ChatRequest):
 def get_order_history():
     """Returns persisted Purchase Order history from SQLite."""
     return {"orders": list_purchase_orders()}
+
+
+@app.get("/api/alerts")
+def get_proactive_alerts_endpoint():
+    """Returns proactive business alerts computed from live SQLite inventory, expiry, and margin records."""
+    from src.domain.analytics_service import AnalyticsService
+
+    res = AnalyticsService().get_proactive_alerts()
+    return {"status": res.status.value, "alerts": res.data or []}
+
+
+@app.get("/api/preferences")
+def list_preferences_endpoint():
+    """Returns saved store business preferences."""
+    from src.backend.db import list_business_preferences
+
+    return {"preferences": list_business_preferences()}
+
+
+@app.post("/api/preferences")
+def save_preference_endpoint(payload: Dict[str, Any] = Body(...)):
+    """Saves or updates a store business preference."""
+    from src.backend.db import upsert_business_preference
+
+    pref_key = str(payload.get("pref_key") or "").strip()
+    pref_value = str(payload.get("pref_value") or "").strip()
+    category = str(payload.get("category") or "general").strip()
+    if not pref_key or not pref_value:
+        raise HTTPException(status_code=400, detail="pref_key and pref_value are required.")
+    saved = upsert_business_preference(pref_key, pref_value, category=category)
+    return {"status": "SAVED", "preference": saved}
+
+
+@app.delete("/api/preferences/{pref_key}")
+def delete_preference_endpoint(pref_key: str):
+    """Deletes a saved store business preference."""
+    from src.backend.db import delete_business_preference
+
+    deleted = delete_business_preference(pref_key)
+    return {"deleted": deleted, "pref_key": pref_key}
 
 
 @app.post("/api/orders/{po_id}/receive")
@@ -691,8 +758,9 @@ def get_merchant_rules():
 
 
 @app.post("/api/rules")
-def save_merchant_rule(req: MerchantRuleRequest):
+def save_merchant_rule(req: MerchantRuleRequest, request: Request):
     """Creates or updates a standing per-SKU procurement rule."""
+    _require_owner_role(request)
     try:
         saved = upsert_merchant_rule(req.model_dump())
     except ValueError as exc:
@@ -773,8 +841,9 @@ def list_suppliers_endpoint():
 
 
 @app.post("/api/inventory/add")
-def add_inventory_item_endpoint(req: AddInventoryItemRequest):
+def add_inventory_item_endpoint(req: AddInventoryItemRequest, request: Request):
     """Adds a new product to SQLite catalog & live inventory_items after HITL confirmation."""
+    _require_owner_role(request)
     from src.domain.inventory_service import InventoryService
     from src.domain.types import BusinessStatus
 
@@ -846,10 +915,63 @@ async def upload_suppliers_json(suppliers_json: UploadFile = File(...)):
     }
 
 
+class PriceUpdateRequest(BaseModel):
+    sku_id: str = Field(..., min_length=1)
+    new_price_lkr: float = Field(..., gt=0)
+    notes: Optional[str] = None
+
+
+class RecordSaleRequest(BaseModel):
+    sku_id: str = Field(..., min_length=1)
+    units_sold: int = Field(..., gt=0)
+    sale_date: Optional[str] = None
+
+
+@app.post("/api/inventory/update-price")
+def update_inventory_price_endpoint(req: PriceUpdateRequest, request: Request):
+    """HITL-confirmed endpoint to update selling_price_lkr for an existing SKU."""
+    _require_owner_role(request)
+    from src.domain.inventory_service import InventoryService
+
+    res = InventoryService().update_price(
+        req.sku_id,
+        new_price=req.new_price_lkr,
+        notes=req.notes or "Confirmed via UI/Chat HITL",
+        actor="merchant_ui",
+    )
+    if res.status.value in ("NO_INVENTORY_RECORD", "VALIDATION_ERROR"):
+        raise HTTPException(status_code=400, detail=res.message or "Failed to update price.")
+    return {"status": "UPDATED", "result": res.model_dump()}
+
+
+@app.post("/api/sales/record")
+def record_daily_sale_endpoint(req: RecordSaleRequest):
+    """Records a live POS daily sale and decrements current_stock atomically."""
+    from src.domain.inventory_service import InventoryService
+
+    inv_svc = InventoryService()
+    stk_res = inv_svc.update_stock(
+        req.sku_id,
+        qty_delta=-req.units_sold,
+        movement_type="POS_SALE",
+        notes=f"POS sale recorded ({req.units_sold} units)",
+        actor="pos_sync",
+    )
+    if stk_res.status.value in ("NO_INVENTORY_RECORD", "VALIDATION_ERROR"):
+        raise HTTPException(status_code=400, detail=stk_res.message or "Unable to record sale.")
+    sale_row = record_daily_sale(req.sku_id, req.units_sold, sale_date=req.sale_date)
+    return {"status": "RECORDED", "sale": sale_row, "inventory": stk_res.data}
+
+
 @app.get("/api/expiry-promo")
 def get_expiry_promo():
     """Returns a customer-ready WhatsApp clearance promo message for expiring items."""
     latest_state = _LAST_ANALYZED_STATE.get("latest") or {}
-    alerts = latest_state.get("expiry_alerts", [])
-    return {"promo_message": generate_expiry_promo_whatsapp(alerts)}
+    alerts = latest_state.get("expiry_alerts")
+    if alerts is None:
+        from src.domain.analytics_service import AnalyticsService
+
+        exp_res = AnalyticsService().get_expiry_analysis()
+        alerts = exp_res.data if isinstance(exp_res.data, list) else []
+    return {"promo_message": generate_expiry_promo_whatsapp(alerts or [])}
 

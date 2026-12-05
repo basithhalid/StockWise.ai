@@ -460,10 +460,53 @@ document.addEventListener("DOMContentLoaded", () => {
       pop.classList.add("hidden");
     }
   });
+  let lastSheetTrigger = null;
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      const exOpen = !document.getElementById("execution-sheet-backdrop")?.classList.contains("hidden");
+      const tkOpen = !document.getElementById("token-sheet-backdrop")?.classList.contains("hidden");
+      if (typeof closeExecutionSheet === "function") closeExecutionSheet();
+      if (typeof closeTokenSheet === "function") closeTokenSheet();
+      const mPop = document.getElementById("model-info-popover");
+      if (mPop) mPop.classList.add("hidden");
+      if ((exOpen || tkOpen) && lastSheetTrigger && typeof lastSheetTrigger.focus === "function") {
+        lastSheetTrigger.focus();
+        lastSheetTrigger = null;
+      }
+    }
+  });
+  const tablist = document.getElementById("main-tablist");
+  if (tablist) {
+    tablist.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx === -1) return;
+      event.preventDefault();
+      const next = tabs[(idx + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+      next.click();
+      next.focus();
+    });
+  }
 });
 
 function setBudget(val) {
   document.getElementById("input-budget").value = val;
+  document.querySelectorAll(".budget-preset-btn").forEach((btn) => {
+    const active = Number(btn.dataset.budgetPreset) === Number(val);
+    btn.classList.toggle("bg-blue-50", active);
+    btn.classList.toggle("text-blue-700", active);
+    btn.classList.toggle("border-blue-300", active);
+    btn.classList.toggle("font-semibold", active);
+    btn.classList.toggle("bg-slate-100", !active);
+    btn.classList.toggle("text-slate-700", !active);
+    btn.classList.toggle("border-slate-200", !active);
+    btn.classList.toggle("font-medium", !active);
+  });
+  if (!currentState) {
+    const lbl = document.getElementById("budget-bar-label");
+    if (lbl) lbl.innerText = `LKR 0 / LKR ${Number(val || 30000).toLocaleString("en-US")}`;
+  }
 }
 
 function toggleUploaders() {
@@ -484,15 +527,20 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.classList.remove("bg-blue-600", "text-white", "font-bold");
     btn.classList.add("text-slate-600", "font-semibold");
+    btn.setAttribute("aria-selected", "false");
+    btn.setAttribute("tabindex", "-1");
   });
 
   const activeBtn = document.getElementById("btn-" + tabId);
   if (activeBtn) {
     activeBtn.classList.remove("text-slate-600", "font-semibold");
     activeBtn.classList.add("bg-blue-600", "text-white", "font-bold");
+    activeBtn.setAttribute("aria-selected", "true");
+    activeBtn.setAttribute("tabindex", "0");
   }
   if (tabId === "tab-chat") {
     fetchModelHealth(false);
+    loadProactiveAlerts();
   }
 }
 
@@ -505,6 +553,7 @@ function showGuardrailBanner(title, msg) {
   document.getElementById("guardrail-title").innerText = title;
   document.getElementById("guardrail-msg").innerText = msg;
   banner.classList.remove("hidden");
+  banner.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function updateOrderStatusHeader(isApproved) {
@@ -527,7 +576,7 @@ function initExecutionMonitor() {
     execTimerInterval = null;
   }
   expandedExecSteps.clear();
-  execPanelCollapsed = false;
+  execPanelCollapsed = true;
   currentExecutionRecord = {
     execution_id: null,
     status: "running",
@@ -549,9 +598,9 @@ function initExecutionMonitor() {
   const errEl = document.getElementById("exec-error-alert");
   if (errEl) errEl.classList.add("hidden");
   const bodyEl = document.getElementById("exec-timeline-body");
-  if (bodyEl) bodyEl.classList.remove("hidden");
+  if (bodyEl) bodyEl.classList.add("hidden");
   const toggleBtn = document.getElementById("btn-toggle-exec-panel");
-  if (toggleBtn) toggleBtn.innerText = "Collapse";
+  if (toggleBtn) toggleBtn.innerText = "Expand";
   const summaryEl = document.getElementById("exec-final-summary");
   if (summaryEl) {
     summaryEl.classList.add("hidden");
@@ -827,6 +876,9 @@ async function runAnalysis() {
     if (!useSample) {
       const invFile = document.getElementById("file-inventory").files[0];
       const salesFile = document.getElementById("file-sales").files[0];
+      if (!invFile && !salesFile && !hasSyncedCustomInventory && !hasSyncedCustomSales) {
+        throw new Error('Select "Use sample grocery shop data" or upload your stock and sales CSV files first.');
+      }
       if (invFile && (customInventoryNeedsSync || !hasSyncedCustomInventory)) {
         formData.append("inventory_csv", invFile);
         uploadedCustomInventoryThisRun = true;
@@ -927,6 +979,10 @@ async function submitDecision(approved) {
     return;
   }
 
+  const btnApprove = document.getElementById("btn-approve");
+  const btnReplan = document.getElementById("btn-replan");
+  if (btnApprove) btnApprove.disabled = true;
+  if (btnReplan) btnReplan.disabled = true;
   try {
     const res = await fetch("/api/decision", {
       method: "POST",
@@ -960,6 +1016,9 @@ async function submitDecision(approved) {
     }
   } catch (err) {
     showGuardrailBanner("Connection Error", err.message);
+  } finally {
+    if (btnApprove) btnApprove.disabled = false;
+    if (btnReplan) btnReplan.disabled = false;
   }
 }
 
@@ -1122,16 +1181,21 @@ function renderReconciliationBanner(recon) {
     box.innerHTML = "";
     return;
   }
+  const flagLabels = {
+    NO_SUPPLIER_FOUND: "No supplier linked",
+    NOT_IN_INVENTORY: "Not in inventory",
+    POSSIBLE_SKU_MISMATCH: "Name mismatch",
+  };
   const counts = recon.counts || {};
   const summaryParts = [];
-  if (counts.NO_SUPPLIER_FOUND) summaryParts.push(`${counts.NO_SUPPLIER_FOUND} NO_SUPPLIER_FOUND`);
-  if (counts.NOT_IN_INVENTORY) summaryParts.push(`${counts.NOT_IN_INVENTORY} NOT_IN_INVENTORY`);
-  if (counts.POSSIBLE_SKU_MISMATCH) summaryParts.push(`${counts.POSSIBLE_SKU_MISMATCH} POSSIBLE_SKU_MISMATCH`);
+  if (counts.NO_SUPPLIER_FOUND) summaryParts.push(`${counts.NO_SUPPLIER_FOUND} without supplier`);
+  if (counts.NOT_IN_INVENTORY) summaryParts.push(`${counts.NOT_IN_INVENTORY} not in stock list`);
+  if (counts.POSSIBLE_SKU_MISMATCH) summaryParts.push(`${counts.POSSIBLE_SKU_MISMATCH} name mismatch`);
   box.classList.remove("hidden");
   box.innerHTML = `
-    <div class="text-xs font-bold text-amber-900">Inventory ↔ Supplier Reconciliation (${escapedUserText(summaryParts.join(", "))})</div>
+    <div class="text-xs font-bold text-amber-900">Supplier &amp; Stock Check (${escapedUserText(summaryParts.join(", "))})</div>
     <ul class="list-disc pl-4 space-y-0.5 text-xs text-amber-800">
-      ${flags.slice(0, 6).map((f) => `<li><strong>${escapedUserText(f.flag)}</strong>: ${escapedUserText(f.message)}</li>`).join("")}
+      ${flags.slice(0, 6).map((f) => `<li><strong>${escapedUserText(flagLabels[f.flag] || f.flag)}</strong>: ${escapedUserText(f.message)}</li>`).join("")}
     </ul>`;
 }
 
@@ -1234,7 +1298,10 @@ function renderDashboard(state) {
             </div>
           </td>
           <td class="py-3 px-4 text-slate-600">${escapedUserText(item.supplier_name)}${note}</td>
-          <td class="py-3 px-4 text-right font-bold text-slate-900">${item.units_ordered} units</td>
+          <td class="py-3 px-4 text-right font-bold text-slate-900">
+            <span>${item.units_ordered} units</span>
+            <button type="button" onclick="prefillOrderAdjust('${escapedUserText(item.product_name)}', ${Number(item.units_ordered)})" class="ml-1.5 text-[10px] font-semibold text-blue-600 hover:underline">Adjust</button>
+          </td>
           <td class="py-3 px-4 text-right text-slate-600">LKR ${fmtLKR(item.unit_price_lkr)}</td>
           <td class="py-3 px-4 text-right font-bold text-emerald-700">LKR ${fmtLKR(item.total_cost_lkr)}</td>
         </tr>`;
@@ -1698,50 +1765,59 @@ function renderChatExecutionSection(steps, isRunning, isExpanded, modelMeta) {
 
 let addActionCardCounter = 0;
 
+function prefillOrderAdjust(productName, currentQty) {
+  const noteInput = document.getElementById("input-replan-note");
+  if (!noteInput) return;
+  noteInput.value = `Adjust ${productName} from ${currentQty} units to `;
+  noteInput.focus();
+  noteInput.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
 function renderPendingAddInventoryCard(actionId, pendingAction) {
   const item = (pendingAction && pendingAction.item) || {};
+  const fid = (f) => `${actionId}-${f}`;
   return `
     <div id="${actionId}" class="mt-3 rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5 text-xs">
       <div class="flex items-center justify-between gap-2">
         <div class="font-bold text-slate-900">Add New Item to Inventory (Confirm Before Saving)</div>
-        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">HITL Approval</span>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Confirmation Required</span>
       </div>
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Product Name</label>
-          <input data-add-field="product_name" type="text" value="${escapedUserText(item.product_name || "")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("product_name")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Product Name</label>
+          <input id="${fid("product_name")}" data-add-field="product_name" type="text" value="${escapedUserText(item.product_name || "")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Category</label>
-          <input data-add-field="category" type="text" value="${escapedUserText(item.category || "Groceries")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("category")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Category</label>
+          <input id="${fid("category")}" data-add-field="category" type="text" value="${escapedUserText(item.category || "Groceries")}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">SKU ID (Optional)</label>
-          <input data-add-field="sku_id" type="text" value="${escapedUserText(item.sku_id || "")}" placeholder="Auto" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("sku_id")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">SKU ID (Optional)</label>
+          <input id="${fid("sku_id")}" data-add-field="sku_id" type="text" value="${escapedUserText(item.sku_id || "")}" placeholder="Auto" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Current Stock</label>
-          <input data-add-field="current_stock" type="number" min="0" value="${Number(item.current_stock ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("current_stock")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Current Stock</label>
+          <input id="${fid("current_stock")}" data-add-field="current_stock" type="number" min="0" value="${Number(item.current_stock ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Safety Stock</label>
-          <input data-add-field="min_safety_stock" type="number" min="0" value="${Number(item.min_safety_stock ?? 10)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("min_safety_stock")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Safety Stock</label>
+          <input id="${fid("min_safety_stock")}" data-add-field="min_safety_stock" type="number" min="0" value="${Number(item.min_safety_stock ?? 10)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Unit Cost (LKR)</label>
-          <input data-add-field="unit_cost_lkr" type="number" min="0" step="0.01" value="${Number(item.unit_cost_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("unit_cost_lkr")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Unit Cost (LKR)</label>
+          <input id="${fid("unit_cost_lkr")}" data-add-field="unit_cost_lkr" type="number" min="0" step="0.01" value="${Number(item.unit_cost_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Selling Price (LKR)</label>
-          <input data-add-field="selling_price_lkr" type="number" min="0" step="0.01" value="${Number(item.selling_price_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("selling_price_lkr")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Selling Price (LKR)</label>
+          <input id="${fid("selling_price_lkr")}" data-add-field="selling_price_lkr" type="number" min="0" step="0.01" value="${Number(item.selling_price_lkr ?? 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Expiry (YYYY-MM-DD)</label>
-          <input data-add-field="expiry_date" type="text" value="${escapedUserText(item.expiry_date || "")}" placeholder="Optional" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("expiry_date")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Expiry (YYYY-MM-DD)</label>
+          <input id="${fid("expiry_date")}" data-add-field="expiry_date" type="text" value="${escapedUserText(item.expiry_date || "")}" placeholder="Optional" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Assignment</label>
-          <select data-add-field="supplier_mode" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs">
+          <label for="${fid("supplier_mode")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Assignment</label>
+          <select id="${fid("supplier_mode")}" data-add-field="supplier_mode" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs">
             <option value="none">No Supplier Yet</option>
             <option value="existing">Existing Supplier</option>
             <option value="new">New Supplier</option>
@@ -1750,42 +1826,42 @@ function renderPendingAddInventoryCard(actionId, pendingAction) {
       </div>
       <div data-add-sup-existing="true" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-blue-200">
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Select Supplier</label>
-          <select data-add-field="existing_supplier_id" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs"></select>
+          <label for="${fid("existing_supplier_id")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Select Supplier</label>
+          <select id="${fid("existing_supplier_id")}" data-add-field="existing_supplier_id" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs"></select>
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR)</label>
-          <input data-add-field="existing_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("existing_unit_price")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR)</label>
+          <input id="${fid("existing_unit_price")}" data-add-field="existing_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ</label>
-          <input data-add-field="existing_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("existing_moq")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ</label>
+          <input id="${fid("existing_moq")}" data-add-field="existing_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
       </div>
       <div data-add-sup-new="true" class="hidden grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-blue-200">
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">New Supplier ID *</label>
-          <input data-add-field="new_supplier_id" type="text" placeholder="e.g. SUP-03" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_supplier_id")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">New Supplier ID *</label>
+          <input id="${fid("new_supplier_id")}" data-add-field="new_supplier_id" type="text" placeholder="e.g. SUP-03" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Name *</label>
-          <input data-add-field="new_supplier_name" type="text" placeholder="e.g. Lanka Foods" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_supplier_name")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Supplier Name *</label>
+          <input id="${fid("new_supplier_name")}" data-add-field="new_supplier_name" type="text" placeholder="e.g. Lanka Foods" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Delivery Days *</label>
-          <input data-add-field="new_delivery_days" type="text" placeholder="Monday, Thursday" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_delivery_days")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Delivery Days *</label>
+          <input id="${fid("new_delivery_days")}" data-add-field="new_delivery_days" type="text" placeholder="Monday, Thursday" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Lead Time (Days) *</label>
-          <input data-add-field="new_lead_time_days" type="number" min="0" value="2" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_lead_time_days")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Lead Time (Days) *</label>
+          <input id="${fid("new_lead_time_days")}" data-add-field="new_lead_time_days" type="number" min="0" value="2" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR) *</label>
-          <input data-add-field="new_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_unit_price")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">Wholesale Price (LKR) *</label>
+          <input id="${fid("new_unit_price")}" data-add-field="new_unit_price" type="number" min="0.01" step="0.01" value="${Number(item.unit_cost_lkr || 0)}" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
         <div>
-          <label class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ *</label>
-          <input data-add-field="new_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
+          <label for="${fid("new_moq")}" class="block text-[10px] font-semibold text-slate-600 mb-0.5">MOQ *</label>
+          <input id="${fid("new_moq")}" data-add-field="new_moq" type="number" min="1" value="1" class="w-full px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 text-xs" />
         </div>
       </div>
       <div data-add-warning="true" class="hidden rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800"></div>
@@ -1942,7 +2018,141 @@ function wirePendingAddInventoryCard(cardEl) {
   });
 }
 
-function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null, execData = null, pendingAction = null) {
+function renderCopilotUiCards(uiPayload, evidencePanel) {
+  let html = "";
+  if (uiPayload && Array.isArray(uiPayload.kpis) && uiPayload.kpis.length) {
+    html += `<div class="mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2">`;
+    for (const k of uiPayload.kpis.slice(0, 4)) {
+      html += `
+        <div class="rounded-xl bg-slate-50 border border-slate-200 px-2.5 py-2">
+          <div class="text-[10px] font-semibold text-slate-400 uppercase">${escapedUserText(k.label)}</div>
+          <div class="text-xs font-extrabold text-slate-800 mt-0.5 tabular-nums">${escapedUserText(k.value)}</div>
+        </div>`;
+    }
+    html += `</div>`;
+  }
+
+  if (uiPayload && uiPayload.simulation && uiPayload.simulation.is_simulated) {
+    const sim = uiPayload.simulation;
+    const cur = sim.current_scenario || {};
+    const nxt = sim.simulated_scenario || {};
+    html += `
+      <div class="mt-2.5 rounded-xl border border-emerald-200 bg-emerald-50/60 p-2.5 text-[11px]">
+        <div class="font-bold text-emerald-800 mb-1">Simulated Scenario (Live Records Unchanged)</div>
+        <div class="grid grid-cols-2 gap-2 text-slate-700">
+          <div>Current: <strong>LKR ${Number(cur.allocated_cost_lkr || 0).toLocaleString()}</strong> (${cur.fulfilled_skus_count || 0} SKUs)</div>
+          <div>Simulated: <strong>LKR ${Number(nxt.allocated_cost_lkr || 0).toLocaleString()}</strong> (${nxt.fulfilled_skus_count || 0} SKUs)</div>
+        </div>
+      </div>`;
+  }
+
+  if (uiPayload && Array.isArray(uiPayload.tables) && uiPayload.tables.length) {
+    const tbl = uiPayload.tables[0];
+    if (tbl && Array.isArray(tbl.rows) && tbl.rows.length) {
+      const cols = Object.keys(tbl.rows[0]).filter((c) => c !== "store_id").slice(0, 4);
+      if (cols.length) {
+        html += `<div class="mt-2.5 overflow-x-auto rounded-xl border border-slate-200 bg-white">
+          <div class="px-2.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-600 uppercase">${escapedUserText(tbl.title || "Details")}</div>
+          <table class="w-full text-[11px] text-left"><thead><tr class="border-b border-slate-100 text-slate-500">`;
+        for (const c of cols) html += `<th class="px-2 py-1 font-semibold">${escapedUserText(c.replace(/_/g, " "))}</th>`;
+        html += `</tr></thead><tbody>`;
+        for (const r of tbl.rows.slice(0, 6)) {
+          html += `<tr class="border-b border-slate-50 last:border-none">`;
+          for (const c of cols) html += `<td class="px-2 py-1 text-slate-700">${escapedUserText(r[c] ?? "—")}</td>`;
+          html += `</tr>`;
+        }
+        html += `</tbody></table></div>`;
+      }
+    }
+  }
+
+  if (evidencePanel && (evidencePanel.calculation_summary || (evidencePanel.source_records || []).length)) {
+    const srcList = (evidencePanel.source_records || []).map((s) => `<li>${escapedUserText(s)}</li>`).join("");
+    const asmList = (evidencePanel.assumptions || []).map((a) => `<li>${escapedUserText(a)}</li>`).join("");
+    html += `
+      <details class="mt-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+        <summary class="cursor-pointer font-bold text-slate-700">How did StockWise reach this decision?</summary>
+        <div class="mt-2 space-y-1.5">
+          <div><span class="font-semibold text-slate-700">Calculation:</span> ${escapedUserText(evidencePanel.calculation_summary || "Deterministic")}</div>
+          <div><span class="font-semibold text-slate-700">Confidence:</span> ${Math.round(Number(evidencePanel.confidence || 1) * 100)}%</div>
+          ${srcList ? `<div><span class="font-semibold text-slate-700">Sources:</span><ul class="list-disc pl-4">${srcList}</ul></div>` : ""}
+          ${asmList ? `<div><span class="font-semibold text-slate-700">Assumptions:</span><ul class="list-disc pl-4">${asmList}</ul></div>` : ""}
+        </div>
+      </details>`;
+  }
+  return html;
+}
+
+function clearChatConversation() {
+  if (chatHistory.length > 0 && !window.confirm("Start a new chat and clear this conversation?")) return;
+  chatHistory = [];
+  const container = document.getElementById("chat-messages");
+  if (container) {
+    container.innerHTML = `
+      <div class="flex items-start gap-3">
+        <div class="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center shrink-0 mt-0.5">
+          <i data-lucide="bot" class="w-4 h-4 text-white"></i>
+        </div>
+        <div class="bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-4 py-3 text-slate-700 max-w-2xl leading-relaxed shadow-sm">
+          Started a fresh conversation. Ask about revenue, inventory health, procurement, expiry risks, suppliers, or what-if simulations!
+        </div>
+      </div>`;
+    refreshIcons();
+  }
+}
+
+async function loadProactiveAlerts() {
+  const bar = document.getElementById("chat-proactive-alerts");
+  if (!bar) return;
+  try {
+    const res = await fetch("/api/alerts");
+    if (!res.ok) return;
+    const data = await res.json();
+    const alerts = data.alerts || [];
+    if (!alerts.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.innerHTML = `<span class="font-bold text-amber-800">Proactive Alerts:</span>` + alerts.slice(0, 3).map((a) => {
+      const btn = a.category === "EXPIRY_EXPOSURE"
+        ? ` <button type="button" onclick="window.copyExpiryPromoFromAlert(this)" class="ml-1.5 underline font-semibold text-amber-700 hover:text-amber-900">Copy WhatsApp Promo</button>`
+        : "";
+      return `<span class="px-2 py-0.5 rounded-full bg-white border border-amber-300 text-amber-900 font-medium">${escapedUserText(a.description)}${btn}</span>`;
+    }).join("");
+    bar.classList.remove("hidden");
+  } catch (_) {}
+}
+
+window.copyExpiryPromoFromAlert = async function(btn) {
+  try {
+    const res = await fetch("/api/expiry-promo");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.promo_message && navigator.clipboard) {
+      await navigator.clipboard.writeText(data.promo_message);
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = "Copy WhatsApp Promo"; }, 2000);
+    }
+  } catch (_) {}
+};
+
+window.confirmPriceUpdate = async function(cardId, skuId, newPrice) {
+  const card = document.getElementById(cardId);
+  try {
+    const res = await fetch("/api/inventory/update-price", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sku_id: skuId, new_price_lkr: newPrice }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Price update failed");
+    if (card) card.innerHTML = `<span class="text-xs font-semibold text-emerald-700">Updated ${escapedUserText(skuId)} price to LKR ${Number(newPrice).toFixed(2)}.</span>`;
+  } catch (err) {
+    if (card) card.innerHTML = `<span class="text-xs font-semibold text-rose-700">${escapedUserText(err.message)}</span>`;
+  }
+};
+
+function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null, csvExport = null, execData = null, pendingAction = null, opts = {}) {
   const container = document.getElementById("chat-messages");
   if (!container) return null;
 
@@ -1969,8 +2179,20 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
     if (pendingAction && pendingAction.action_type === "add_inventory_item") {
       addActionId = `add-inv-card-${++addActionCardCounter}`;
       addActionHtml = renderPendingAddInventoryCard(addActionId, pendingAction);
+    } else if (pendingAction && pendingAction.action_type === "price_update") {
+      const pid = `price-upd-${++addActionCardCounter}`;
+      addActionHtml = `
+        <div id="${pid}" class="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3">
+          <div class="text-xs text-slate-700">
+            <strong>${escapedUserText(pendingAction.product_name || pendingAction.sku_id)}</strong>:
+            LKR ${Number(pendingAction.current_price_lkr || 0).toFixed(2)} &rarr;
+            <strong class="text-emerald-700">LKR ${Number(pendingAction.new_price_lkr || 0).toFixed(2)}</strong>
+          </div>
+          <button type="button" onclick="window.confirmPriceUpdate('${pid}', '${escapedUserText(pendingAction.sku_id)}', ${Number(pendingAction.new_price_lkr || 0)})" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0">Confirm &amp; Update Price</button>
+        </div>`;
     }
     const csvExportHtml = csvExport ? renderCsvExportCard(csvExport) : "";
+    const uiCardsHtml = renderCopilotUiCards(opts.uiPayload || null, opts.evidencePanel || null);
     const execHtml = execData
       ? renderChatExecutionSection(execData.steps, execData.isRunning, execData.isExpanded, execData.modelMeta)
       : "";
@@ -1982,6 +2204,7 @@ function appendChatBubble(role, text, isGuardrail = false, pendingReceipt = null
       <div class="border ${borderClass} rounded-2xl rounded-tl-sm px-4 py-3 max-w-2xl leading-relaxed shadow-sm flex-1">
         ${execHtml}
         <div>${formatChatMarkdown(text)}</div>
+        ${uiCardsHtml}
         ${receiptCardHtml}
         ${addActionHtml}
         ${csvExportHtml}
@@ -2177,7 +2400,11 @@ async function submitChatMessage(message) {
       finalData.pending_receipt || null,
       finalData.csv_export || null,
       collapsedExecData,
-      finalData.pending_action || null
+      finalData.pending_action || null,
+      {
+        uiPayload: finalData.ui_payload || null,
+        evidencePanel: finalData.evidence_panel || null,
+      }
     );
     chatHistory.push({ role: "assistant", content: reply });
     updatePrivacyPill(finalData.privacy_mode);
@@ -2342,7 +2569,36 @@ function showRulesStatus(msg, isError = false) {
   el.innerText = msg;
 }
 
+async function populateRuleDatalists() {
+  const skuList = document.getElementById("sku-datalist");
+  if (skuList && currentState) {
+    const seen = new Map();
+    [...(currentState.deficits || []), ...(currentState.demand_trends || []), ...(currentState.profitability_report || []), ...(currentState.optimized_items || [])]
+      .forEach((item) => {
+        if (item && item.sku_id && !seen.has(item.sku_id)) {
+          seen.set(item.sku_id, item.product_name || item.sku_id);
+        }
+      });
+    skuList.innerHTML = Array.from(seen.entries())
+      .map(([sku, name]) => `<option value="${escapedUserText(sku)}">${escapedUserText(name)}</option>`)
+      .join("");
+  }
+  const supList = document.getElementById("supplier-datalist");
+  if (supList && supList.children.length === 0) {
+    try {
+      const res = await fetch("/api/suppliers");
+      if (res.ok) {
+        const data = await res.json();
+        supList.innerHTML = (data.suppliers || [])
+          .map((s) => `<option value="${escapedUserText(s.supplier_id)}">${escapedUserText(s.supplier_name)}</option>`)
+          .join("");
+      }
+    } catch (_) {}
+  }
+}
+
 async function loadMerchantRules() {
+  populateRuleDatalists();
   const tbody = document.getElementById("merchant-rules-body");
   if (!tbody) return;
   try {
@@ -2438,6 +2694,7 @@ async function saveMerchantRule(event) {
 
 async function removeMerchantRule(skuId) {
   if (!skuId) return;
+  if (!window.confirm(`Delete standing rule for ${skuId}?`)) return;
   showRulesStatus("");
   try {
     const res = await fetch(`/api/rules/${encodeURIComponent(skuId)}`, { method: "DELETE" });
