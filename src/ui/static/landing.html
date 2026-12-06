@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockWise AI: Restocking Ledger for Grocery Shops</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
+    :root {
+      --sw-paper: #F7F8F5;
+      --sw-sheet: #FFFFFF;
+      --sw-tea: #14532D;
+      --sw-tea-hover: #166534;
+      --sw-brass: #B45309;
+      --sw-ink: #111827;
+      --sw-muted: #4B5563;
+      --sw-line: #DCE1D8;
+    }
+    body {
+      background-color: var(--sw-paper);
+      color: var(--sw-ink);
+      font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    h1, h2, h3, .font-display {
+      font-family: 'Bricolage Grotesque', 'IBM Plex Sans', sans-serif;
+    }
+    h1 { font-size: 2.5rem; line-height: 1.08; }
+    h2 { font-size: 1.5rem; line-height: 1.25; }
+    .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    :focus-visible { outline: 2px solid #14532D; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased">
+
+  <!-- Top Ledger Header -->
+  <header class="border-b border-[#DCE1D8] bg-white sticky top-0 z-30">
+    <div class="max-w-6xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <a href="/welcome" class="flex items-center gap-3 text-[#111827]">
+        <span class="w-9 h-9 rounded-lg bg-[#14532D] text-white flex items-center justify-center font-display font-bold text-base">SW</span>
+        <span>
+          <span class="font-display font-bold text-lg tracking-tight block leading-none">StockWise AI</span>
+          <span class="text-xs text-[#4B5563]">Grocery Restocking &amp; Expiry Desk</span>
+        </span>
+      </a>
+      <nav aria-label="Primary Navigation" class="flex items-center gap-3 text-sm">
+        <a href="#how-it-works" class="px-3 py-1.5 text-[#4B5563] hover:text-[#111827] font-medium">How it works</a>
+        <a href="#privacy" class="px-3 py-1.5 text-[#4B5563] hover:text-[#111827] font-medium">Privacy</a>
+        <a href="/" class="px-4 py-2 rounded-lg bg-[#14532D] hover:bg-[#166534] text-white font-semibold text-sm transition">
+          Open Shop Desk
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="flex-1">
+    <!-- Hero: Value Proposition + Interactive 7-Day Restock Slip -->
+    <section class="max-w-6xl mx-auto px-6 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+      <div class="lg:col-span-6 space-y-6">
+        <h1 class="font-display text-4xl sm:text-5xl font-extrabold tracking-tight text-[#111827] leading-[1.08]">
+          Stop guessing what to buy with today's cash.
+        </h1>
+        <p class="text-base sm:text-lg text-[#4B5563] leading-relaxed max-w-[58ch]">
+          StockWise checks your live shelf stock, past 14 days of sales, supplier availability, and upcoming expiry dates to draft one budget-safe wholesale order every morning. Nothing is ordered until you approve it.
+        </p>
+
+        <div class="flex flex-wrap items-center gap-3 pt-1">
+          <a href="/" class="px-5 py-3 rounded-lg bg-[#14532D] hover:bg-[#166534] text-white font-semibold text-sm transition">
+            Open Shop Desk
+          </a>
+          <a href="#how-it-works" class="px-5 py-3 rounded-lg bg-white border border-[#DCE1D8] hover:border-[#14532D] text-[#111827] font-semibold text-sm transition">
+            See morning workflow
+          </a>
+        </div>
+
+        <dl class="pt-6 border-t border-[#DCE1D8] grid grid-cols-3 gap-4 max-w-lg text-left">
+          <div>
+            <dt class="text-xs text-[#4B5563]">Budget overrun</dt>
+            <dd class="font-display text-xl font-bold text-[#14532D] mt-0.5">0% hard cap</dd>
+          </div>
+          <div>
+            <dt class="text-xs text-[#4B5563]">Expiry protection</dt>
+            <dd class="font-display text-xl font-bold text-[#B45309] mt-0.5">3-day holdback</dd>
+          </div>
+          <div>
+            <dt class="text-xs text-[#4B5563]">Cloud privacy</dt>
+            <dd class="font-display text-xl font-bold text-[#111827] mt-0.5">Offline option</dd>
+          </div>
+        </dl>
+      </div>
+
+      <!-- Interactive Live 7-Day Restock Slip -->
+      <div class="lg:col-span-6 bg-white border border-[#DCE1D8] rounded-xl shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-[#DCE1D8] flex flex-wrap items-center justify-between gap-3 bg-[#F7F8F5]/60">
+          <div>
+            <h2 class="font-display text-base font-bold text-[#111827]">Sample 7-Day Restock Slip</h2>
+            <p class="text-xs text-[#4B5563]">Tap a daily cash budget to preview how orders prioritize urgent stock.</p>
+          </div>
+          <div role="group" aria-label="Sample cash budget" class="flex items-center gap-1.5">
+            <button type="button" onclick="setDemoSlip(15000)" data-slip-btn="15000" aria-pressed="false" class="slip-btn px-2.5 py-1 rounded-md text-xs font-semibold border border-[#DCE1D8] bg-white text-[#4B5563]">LKR 15k</button>
+            <button type="button" onclick="setDemoSlip(30000)" data-slip-btn="30000" aria-pressed="true" class="slip-btn px-2.5 py-1 rounded-md text-xs font-semibold border border-[#14532D] bg-[#14532D] text-white">LKR 30k</button>
+            <button type="button" onclick="setDemoSlip(50000)" data-slip-btn="50000" aria-pressed="false" class="slip-btn px-2.5 py-1 rounded-md text-xs font-semibold border border-[#DCE1D8] bg-white text-[#4B5563]">LKR 50k</button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[#DCE1D8] text-[#4B5563] bg-[#F7F8F5]/40">
+                <th class="py-2.5 px-4 font-semibold">Item</th>
+                <th class="py-2.5 px-4 font-semibold">Supplier</th>
+                <th class="py-2.5 px-4 text-right font-semibold">Qty</th>
+                <th class="py-2.5 px-4 text-right font-semibold">Cost (LKR)</th>
+              </tr>
+            </thead>
+            <tbody id="demo-slip-body" class="divide-y divide-[#DCE1D8]/70"></tbody>
+          </table>
+        </div>
+
+        <div class="px-5 py-3.5 border-t border-[#DCE1D8] bg-[#F7F8F5]/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span id="demo-slip-note" class="text-[#B45309] font-medium"></span>
+          <span id="demo-slip-total" class="font-bold text-[#14532D]"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Step Sequential Morning Workflow -->
+    <section id="how-it-works" class="border-t border-[#DCE1D8] bg-white">
+      <div class="max-w-6xl mx-auto px-6 py-12 space-y-8">
+        <div class="max-w-2xl">
+          <h2 class="font-display text-2xl sm:text-3xl font-bold text-[#111827]">How one morning run saves cash</h2>
+          <p class="text-sm text-[#4B5563] mt-1.5">Built around the real sequence a Sri Lankan retail shop follows before supplier trucks arrive.</p>
+        </div>
+
+        <ol class="grid grid-cols-1 md:grid-cols-3 gap-8 divide-y md:divide-y-0 md:divide-x divide-[#DCE1D8]">
+          <li class="pt-4 md:pt-0 md:pr-6 space-y-2">
+            <span class="font-mono text-xs font-semibold text-[#14532D]">01</span>
+            <h3 class="font-display text-lg font-bold text-[#111827]">Read live stock and sales speed</h3>
+            <p class="text-sm text-[#4B5563] leading-relaxed">Calculates how many days of stock remain per product from your last 14 days of sales, flagging fast-moving staples before they run dry.</p>
+          </li>
+          <li class="pt-6 md:pt-0 md:px-6 space-y-2">
+            <span class="font-mono text-xs font-semibold text-[#14532D]">02</span>
+            <h3 class="font-display text-lg font-bold text-[#111827]">Fail over vendors and block waste</h3>
+            <p class="text-sm text-[#4B5563] leading-relaxed">Automatically switches to an in-stock backup supplier when your usual wholesaler runs out, and pauses fresh reorders on items expiring within 3 days.</p>
+          </li>
+          <li class="pt-6 md:pt-0 md:pl-6 space-y-2">
+            <span class="font-mono text-xs font-semibold text-[#14532D]">03</span>
+            <h3 class="font-display text-lg font-bold text-[#111827]">Approve and send on WhatsApp</h3>
+            <p class="text-sm text-[#4B5563] leading-relaxed">Review every line item against your cash limit, copy ready-to-send supplier order messages, and broadcast clearance discounts for expiring stock.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Privacy & Financial Control -->
+    <section id="privacy" class="border-t border-[#DCE1D8]">
+      <div class="max-w-6xl mx-auto px-6 py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+        <div class="lg:col-span-7 space-y-3">
+          <h2 class="font-display text-2xl font-bold text-[#111827]">Your supplier prices and cash reserves stay on your device</h2>
+          <p class="text-sm text-[#4B5563] leading-relaxed max-w-[65ch]">
+            Enable Strict Offline Private Mode to run every forecast, purchase order, and copilot question locally with zero cloud calls. When online AI explanations are active, Privacy Shield replaces product names, suppliers, phone numbers, and exact unit prices with anonymous tokens before any request leaves your computer.
+          </p>
+        </div>
+        <div class="lg:col-span-5 flex lg:justify-end">
+          <a href="/" class="px-5 py-3 rounded-lg bg-[#14532D] hover:bg-[#166534] text-white font-semibold text-sm transition">
+            Launch StockWise Shop Desk
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="border-t border-[#DCE1D8] bg-white">
+    <div class="max-w-6xl mx-auto px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-xs text-[#4B5563]">
+      <span>StockWise AI: Restocking, Expiry Alerts &amp; Profit Copilot</span>
+      <a href="/" class="font-semibold text-[#14532D] hover:underline">Go to Shop Desk</a>
+    </div>
+  </footer>
+
+  <script>
+    const SLIP_DATA = {
+      15000: {
+        rows: [
+          { sku: "SKU-001", name: "Anchor Milk Powder 400g", sup: "Pettah Central (Backup)", qty: 8, cost: "8,480.00" },
+          { sku: "SKU-003", name: "Keeri Samba Rice 5kg", sup: "Kumara Wholesale", qty: 4, cost: "5,600.00" },
+        ],
+        note: "Marie Biscuits held back: 3 units expire in 3 days (20% discount suggested).",
+        total: "Allocated: LKR 14,080.00 / 15,000.00",
+      },
+      30000: {
+        rows: [
+          { sku: "SKU-001", name: "Anchor Milk Powder 400g", sup: "Pettah Central (Backup)", qty: 12, cost: "12,720.00" },
+          { sku: "SKU-003", name: "Keeri Samba Rice 5kg", sup: "Kumara Wholesale", qty: 7, cost: "9,800.00" },
+          { sku: "SKU-002", name: "White Sugar 1kg", sup: "Kumara Wholesale", qty: 24, cost: "6,120.00" },
+        ],
+        note: "Kumara Milk Powder out of stock: failed over to Pettah Central.",
+        total: "Allocated: LKR 28,640.00 / 30,000.00",
+      },
+      50000: {
+        rows: [
+          { sku: "SKU-001", name: "Anchor Milk Powder 400g", sup: "Pettah Central (Backup)", qty: 16, cost: "16,960.00" },
+          { sku: "SKU-003", name: "Keeri Samba Rice 5kg", sup: "Kumara Wholesale", qty: 10, cost: "14,000.00" },
+          { sku: "SKU-002", name: "White Sugar 1kg", sup: "Kumara Wholesale", qty: 30, cost: "7,650.00" },
+          { sku: "SKU-005", name: "Mysore Dhal 1kg", sup: "Pettah Central", qty: 15, cost: "6,750.00" },
+        ],
+        note: "All critical 7-day deficits covered within budget.",
+        total: "Allocated: LKR 45,360.00 / 50,000.00",
+      },
+    };
+
+    function setDemoSlip(budget) {
+      const cfg = SLIP_DATA[budget] || SLIP_DATA[30000];
+      const tbody = document.getElementById("demo-slip-body");
+      tbody.innerHTML = cfg.rows.map((r) => `
+        <tr>
+          <td class="py-2.5 px-4">
+            <div class="font-semibold text-[#111827]">${r.name}</div>
+            <div class="font-mono text-[10px] text-[#4B5563]">${r.sku}</div>
+          </td>
+          <td class="py-2.5 px-4 text-[#4B5563]">${r.sup}</td>
+          <td class="py-2.5 px-4 text-right font-semibold text-[#111827]">${r.qty}</td>
+          <td class="py-2.5 px-4 text-right font-semibold text-[#111827]">${r.cost}</td>
+        </tr>
+      `).join("");
+      document.getElementById("demo-slip-note").textContent = cfg.note;
+      document.getElementById("demo-slip-total").textContent = cfg.total;
+      document.querySelectorAll(".slip-btn").forEach((b) => {
+        const on = Number(b.dataset.slipBtn) === Number(budget);
+        b.classList.toggle("bg-[#14532D]", on);
+        b.classList.toggle("text-white", on);
+        b.classList.toggle("border-[#14532D]", on);
+        b.classList.toggle("bg-white", !on);
+        b.classList.toggle("text-[#4B5563]", !on);
+        b.classList.toggle("border-[#DCE1D8]", !on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    setDemoSlip(30000);
+  </script>
+</body>
+</html>

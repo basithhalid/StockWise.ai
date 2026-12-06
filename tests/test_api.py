@@ -53,6 +53,13 @@ def test_api_health_and_dashboard_html():
     assert "calibration-notes-box" in html_res.text
     assert "Strict Offline Private Mode" in html_res.text
 
+    # 3. Landing page (/welcome and /landing)
+    welcome_res = client.get("/welcome")
+    assert welcome_res.status_code == 200
+    assert "StockWise AI" in welcome_res.text
+    assert "Open Shop Desk" in welcome_res.text
+    assert client.get("/landing").status_code == 200
+
 
 def test_api_analyze_decision_and_guardrails():
     # 1. Invalid budget guardrail check

@@ -494,13 +494,13 @@ function setBudget(val) {
   document.getElementById("input-budget").value = val;
   document.querySelectorAll(".budget-preset-btn").forEach((btn) => {
     const active = Number(btn.dataset.budgetPreset) === Number(val);
-    btn.classList.toggle("bg-blue-50", active);
-    btn.classList.toggle("text-blue-700", active);
-    btn.classList.toggle("border-blue-300", active);
+    btn.classList.toggle("bg-emerald-900/10", active);
+    btn.classList.toggle("text-[#14532D]", active);
+    btn.classList.toggle("border-[#14532D]/40", active);
     btn.classList.toggle("font-semibold", active);
-    btn.classList.toggle("bg-slate-100", !active);
-    btn.classList.toggle("text-slate-700", !active);
-    btn.classList.toggle("border-slate-200", !active);
+    btn.classList.toggle("bg-[#F7F8F5]", !active);
+    btn.classList.toggle("text-[#4B5563]", !active);
+    btn.classList.toggle("border-[#DCE1D8]", !active);
     btn.classList.toggle("font-medium", !active);
   });
   if (!currentState) {
@@ -525,16 +525,16 @@ function switchTab(tabId) {
   if (target) target.classList.remove("hidden");
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.classList.remove("bg-blue-600", "text-white", "font-bold");
-    btn.classList.add("text-slate-600", "font-semibold");
+    btn.classList.remove("bg-[#14532D]", "text-white", "font-bold");
+    btn.classList.add("text-[#4B5563]", "font-semibold");
     btn.setAttribute("aria-selected", "false");
     btn.setAttribute("tabindex", "-1");
   });
 
   const activeBtn = document.getElementById("btn-" + tabId);
   if (activeBtn) {
-    activeBtn.classList.remove("text-slate-600", "font-semibold");
-    activeBtn.classList.add("bg-blue-600", "text-white", "font-bold");
+    activeBtn.classList.remove("text-[#4B5563]", "font-semibold");
+    activeBtn.classList.add("bg-[#14532D]", "text-white", "font-bold");
     activeBtn.setAttribute("aria-selected", "true");
     activeBtn.setAttribute("tabindex", "0");
   }

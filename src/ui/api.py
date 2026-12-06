@@ -209,6 +209,15 @@ def serve_dashboard():
     return FileResponse(str(index_file))
 
 
+@app.get("/welcome", include_in_schema=False)
+@app.get("/landing", include_in_schema=False)
+def serve_landing():
+    landing_file = STATIC_DIR / "landing.html"
+    if not landing_file.exists():
+        raise HTTPException(status_code=404, detail="Landing page not found.")
+    return FileResponse(str(landing_file))
+
+
 @app.get("/api/health")
 def health_check():
     _ensure_seeded()

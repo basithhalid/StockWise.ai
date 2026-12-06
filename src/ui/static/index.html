@@ -12,37 +12,47 @@
   </script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
     :root {
       --sw-surface: #ffffff;
-      --sw-bg: #f8fafc;
-      --sw-border: #e2e8f0;
-      --sw-fg: #0f172a;
-      --sw-muted: #64748b;
+      --sw-bg: #F7F8F5;
+      --sw-border: #DCE1D8;
+      --sw-fg: #111827;
+      --sw-muted: #4B5563;
+      --sw-tea: #14532D;
+      --sw-brass: #B45309;
     }
     html.dark {
-      --sw-surface: #0f172a;
-      --sw-bg: #020617;
-      --sw-border: #1e293b;
-      --sw-fg: #f8fafc;
-      --sw-muted: #94a3b8;
+      --sw-surface: #111C17;
+      --sw-bg: #0B1310;
+      --sw-border: #1F332A;
+      --sw-fg: #F3F5F2;
+      --sw-muted: #9CA8A1;
     }
-    body { font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
+    body { background-color: var(--sw-bg); color: var(--sw-fg); font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
+    h1, h2, h3, h4 { font-family: 'Bricolage Grotesque', 'IBM Plex Sans', sans-serif; }
     h1 { font-size: 1.5rem; line-height: 2rem; }
     h2, h3 { font-size: 1rem; line-height: 1.5rem; }
     code, pre, .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
-    :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
-    ::selection { background: #2563eb; color: #ffffff; }
+    :focus-visible { outline: 2px solid #14532D; outline-offset: 2px; }
+    ::selection { background: #14532D; color: #ffffff; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
     html.dark ::-webkit-scrollbar-thumb { background: #334155; }
-    html.dark body { background-color: #020617; color: #e2e8f0; }
-    html.dark .bg-white { background-color: #0f172a !important; }
+    html.dark body { background-color: #0B1310 !important; color: #E5ECE8 !important; }
+    html.dark .bg-white { background-color: #111C17 !important; }
+    html.dark .bg-\[\#F7F8F5\],
     html.dark .bg-slate-50,
     html.dark .bg-slate-50\/50,
     html.dark .bg-slate-50\/70,
-    html.dark .bg-slate-50\/80 { background-color: #0b1220 !important; }
+    html.dark .bg-slate-50\/80 { background-color: #0D1612 !important; }
+    html.dark .border-\[\#DCE1D8\],
+    html.dark .divide-\[\#DCE1D8\] > :not([hidden]) ~ :not([hidden]) { border-color: #1F332A !important; }
+    html.dark .text-\[\#111827\] { color: #F3F5F2 !important; }
+    html.dark .text-\[\#4B5563\] { color: #9CA8A1 !important; }
+    html.dark .text-\[\#14532D\] { color: #4ADE80 !important; }
+    html.dark .text-\[\#B45309\] { color: #FCD34D !important; }
     html.dark .bg-slate-100 { background-color: #1e293b !important; }
     html.dark .bg-emerald-50,
     html.dark .bg-emerald-50\/70 { background-color: rgba(6, 78, 59, 0.35) !important; border-color: rgba(16, 185, 129, 0.35) !important; }
@@ -86,33 +96,36 @@
     html.dark .hover\:bg-slate-50:hover { background-color: #1e293b !important; }
   </style>
 </head>
-<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col transition-colors">
+<body class="bg-[#F7F8F5] text-[#111827] min-h-screen flex flex-col transition-colors">
 
-  <!-- Clean, Friendly Top Header -->
-  <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+  <!-- Ceylon Market Ledger Header -->
+  <header class="bg-white border-b border-[#DCE1D8] sticky top-0 z-30">
     <div class="max-w-7xl mx-auto px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center shadow-sm">
+        <div class="w-10 h-10 rounded-xl bg-[#14532D] flex items-center justify-center shadow-sm">
           <i data-lucide="store" class="w-5 h-5 text-white"></i>
         </div>
         <div>
-          <h1 class="text-2xl font-extrabold tracking-tight text-slate-900">StockWise AI</h1>
-          <p class="text-xs text-slate-500">Smart Restocking, Expiry Alerts &amp; Profit Assistant for Your Shop</p>
+          <h1 class="text-2xl font-extrabold tracking-tight text-[#111827]">StockWise AI</h1>
+          <p class="text-xs text-[#4B5563]">Smart Restocking, Expiry Alerts &amp; Profit Assistant for Your Shop</p>
         </div>
       </div>
 
-      <!-- Simple 3-Step Order Progress + Theme + Chat Button -->
+      <!-- Step Progress + Overview + Theme + Chat -->
       <div class="flex items-center gap-2.5">
-        <div class="hidden sm:flex items-center gap-2 bg-slate-100 px-3.5 py-1.5 rounded-full text-xs font-medium text-slate-600 border border-slate-200">
-          <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-blue-500"></span>
+        <div class="hidden md:flex items-center gap-2 bg-[#F7F8F5] px-3.5 py-1.5 rounded-full text-xs font-medium text-[#4B5563] border border-[#DCE1D8]">
+          <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-[#14532D]"></span>
           <span id="status-label" aria-live="polite">Step 1 of 3: Upload CSVs or Select Sample Data</span>
         </div>
+        <a href="/welcome" class="hidden sm:inline-flex px-3 py-2 rounded-xl text-xs font-semibold text-[#4B5563] hover:text-[#111827] hover:bg-[#F7F8F5] transition">
+          Overview
+        </a>
         <button id="btn-theme-toggle" type="button" onclick="toggleTheme()" title="Toggle Light / Dark Theme" aria-label="Toggle Light or Dark Theme"
-          class="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition">
+          class="p-2 rounded-xl bg-[#F7F8F5] hover:bg-slate-200 text-[#111827] border border-[#DCE1D8] transition">
           <i id="theme-toggle-icon" data-lucide="moon" class="w-4 h-4"></i>
         </button>
-        <button onclick="switchTab('tab-chat')" class="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-semibold flex items-center gap-1.5 transition">
-          <i data-lucide="message-circle" class="w-4 h-4 text-blue-600"></i>
+        <button onclick="switchTab('tab-chat')" class="px-3.5 py-2 rounded-xl bg-white hover:bg-[#F7F8F5] text-[#111827] border border-[#DCE1D8] text-xs font-semibold flex items-center gap-1.5 transition">
+          <i data-lucide="message-circle" class="w-4 h-4 text-[#14532D]"></i>
           <span>Ask AI Assistant</span>
         </button>
       </div>
@@ -122,38 +135,38 @@
   <!-- Main Workspace -->
   <div class="max-w-7xl w-full mx-auto px-6 py-6 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6">
 
-    <!-- Left Sidebar: Simple Shop Settings (3 cols) -->
+    <!-- Left Sidebar: Shop Desk Settings (3 cols) -->
     <aside class="lg:col-span-3 space-y-4">
-      <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-5">
-        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
-          <i data-lucide="wallet" class="w-4 h-4 text-blue-600"></i>
+      <div class="bg-white border border-[#DCE1D8] rounded-xl p-5 space-y-5">
+        <h2 class="text-base font-bold text-[#111827] flex items-center gap-2">
+          <i data-lucide="wallet" class="w-4 h-4 text-[#14532D]"></i>
           <span>Your Purchasing Budget</span>
         </h2>
 
         <!-- Budget Input -->
         <div>
-          <label for="input-budget" class="block text-xs font-medium text-slate-600 mb-1.5">Cash Available to Spend (LKR)</label>
+          <label for="input-budget" class="block text-xs font-medium text-[#4B5563] mb-1.5">Cash Available to Spend (LKR)</label>
           <div class="relative">
             <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-xs font-bold text-slate-400">LKR</span>
             <input id="input-budget" type="number" min="1000" max="1000000" step="1000" value="30000"
-              class="w-full pl-11 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-bold text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white" />
+              class="w-full pl-11 pr-3 py-2.5 bg-[#F7F8F5] border border-[#DCE1D8] rounded-lg text-sm font-bold text-[#111827] focus:outline-none focus:border-[#14532D] focus:bg-white" />
           </div>
           <div class="flex flex-wrap gap-1.5 mt-2">
-            <button type="button" data-budget-preset="15000" onclick="setBudget(15000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 font-medium transition">15,000</button>
-            <button type="button" data-budget-preset="30000" onclick="setBudget(30000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-blue-50 text-blue-700 border border-blue-300 font-semibold transition">30,000</button>
-            <button type="button" data-budget-preset="50000" onclick="setBudget(50000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 font-medium transition">50,000</button>
+            <button type="button" data-budget-preset="15000" onclick="setBudget(15000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-[#F7F8F5] hover:bg-slate-200 text-[#4B5563] border border-[#DCE1D8] font-medium transition">15,000</button>
+            <button type="button" data-budget-preset="30000" onclick="setBudget(30000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-emerald-900/10 text-[#14532D] border border-[#14532D]/40 font-semibold transition">30,000</button>
+            <button type="button" data-budget-preset="50000" onclick="setBudget(50000)" class="budget-preset-btn px-2.5 py-1 text-xs rounded-lg bg-[#F7F8F5] hover:bg-slate-200 text-[#4B5563] border border-[#DCE1D8] font-medium transition">50,000</button>
           </div>
         </div>
 
         <!-- Planning Days Slider -->
         <div>
           <div class="flex justify-between text-xs mb-1.5">
-            <label for="input-horizon" class="font-medium text-slate-600">Plan Stock For Next</label>
-            <span class="font-bold text-blue-600"><span id="horizon-val">7</span> Days</span>
+            <label for="input-horizon" class="font-medium text-[#4B5563]">Plan Stock For Next</label>
+            <span class="font-bold text-[#14532D]"><span id="horizon-val">7</span> Days</span>
           </div>
           <input id="input-horizon" type="range" min="3" max="30" value="7"
             oninput="document.getElementById('horizon-val').innerText = this.value"
-            class="w-full accent-blue-600 cursor-pointer" />
+            class="w-full accent-[#14532D] cursor-pointer" />
           <div class="flex justify-between text-[11px] text-slate-400 mt-0.5">
             <span>3 Days</span>
             <span>1 Week</span>
@@ -206,7 +219,7 @@
 
         <!-- Run Button -->
         <button id="btn-run" onclick="runAnalysis()"
-          class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition">
+          class="w-full py-3 px-4 rounded-xl bg-[#14532D] hover:bg-[#166534] text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition">
           <i data-lucide="sparkles" class="w-4 h-4"></i>
           <span>Create My Shopping Plan</span>
         </button>
@@ -228,64 +241,52 @@
         <button type="button" onclick="hideGuardrailBanner()" aria-label="Dismiss notice" class="px-2 py-0.5 rounded-md text-xs font-bold text-rose-700 hover:bg-rose-100">×</button>
       </div>
 
-      <!-- 4 Clean, Easy-to-Read Summary Cards -->
-      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
-          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
-            <span>Order Total vs. Budget</span>
-            <i data-lucide="shopping-bag" class="w-4 h-4 text-emerald-600"></i>
-          </div>
-          <div id="kpi-spent" class="text-xl font-extrabold text-slate-900 mt-1">--</div>
-          <div id="kpi-remaining" class="text-xs text-emerald-600 font-medium mt-0.5">Within your budget</div>
+      <!-- Unified Morning Ledger Strip -->
+      <div class="bg-white border border-[#DCE1D8] rounded-xl grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#DCE1D8]">
+        <div class="p-4">
+          <div class="text-xs text-[#4B5563] font-medium">Order Total vs. Budget</div>
+          <div id="kpi-spent" class="text-xl font-extrabold text-[#111827] mt-1">--</div>
+          <div id="kpi-remaining" class="text-xs text-[#14532D] font-medium mt-0.5">Within your budget</div>
         </div>
 
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
-          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
-            <span>Items Running Low</span>
-            <i data-lucide="package-minus" class="w-4 h-4 text-blue-600"></i>
-          </div>
-          <div id="kpi-deficits" class="text-xl font-extrabold text-slate-900 mt-1">--</div>
-          <div id="kpi-critical" class="text-xs text-rose-600 font-medium mt-0.5">Need restocking soon</div>
+        <div class="p-4">
+          <div class="text-xs text-[#4B5563] font-medium">Items Running Low</div>
+          <div id="kpi-deficits" class="text-xl font-extrabold text-[#111827] mt-1">--</div>
+          <div id="kpi-critical" class="text-xs text-rose-700 font-medium mt-0.5">Need restocking soon</div>
         </div>
 
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
-          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
-            <span>Expiring Soon</span>
-            <i data-lucide="clock" class="w-4 h-4 text-orange-500"></i>
-          </div>
-          <div id="kpi-expiry" class="text-xl font-extrabold text-slate-900 mt-1">--</div>
-          <div id="kpi-expiry-sub" class="text-xs text-orange-600 font-medium mt-0.5">Put on discount sale</div>
+        <div class="p-4">
+          <div class="text-xs text-[#4B5563] font-medium">Expiring Soon</div>
+          <div id="kpi-expiry" class="text-xl font-extrabold text-[#111827] mt-1">--</div>
+          <div id="kpi-expiry-sub" class="text-xs text-[#B45309] font-medium mt-0.5">Put on discount sale</div>
         </div>
 
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
-          <div class="text-xs text-slate-500 font-medium flex items-center justify-between">
-            <span>Low-Profit Products</span>
-            <i data-lucide="trending-up" class="w-4 h-4 text-purple-600"></i>
-          </div>
-          <div id="kpi-lowmargin" class="text-xl font-extrabold text-slate-900 mt-1">--</div>
-          <div class="text-xs text-purple-600 font-medium mt-0.5">Review selling prices</div>
+        <div class="p-4">
+          <div class="text-xs text-[#4B5563] font-medium">Low-Profit Products</div>
+          <div id="kpi-lowmargin" class="text-xl font-extrabold text-[#111827] mt-1">--</div>
+          <div class="text-xs text-[#4B5563] font-medium mt-0.5">Review selling prices</div>
         </div>
       </div>
 
       <!-- 5 Simple, Plain-English Navigation Tabs -->
-      <div id="main-tablist" role="tablist" aria-label="StockWise Workspace Views" class="bg-white p-1.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap gap-1">
-        <button role="tab" tabindex="0" aria-selected="true" aria-controls="tab-po" onclick="switchTab('tab-po')" id="btn-tab-po" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-bold bg-blue-600 text-white flex items-center justify-center gap-1.5 transition">
+      <div id="main-tablist" role="tablist" aria-label="StockWise Workspace Views" class="bg-white p-1.5 rounded-xl border border-[#DCE1D8] flex flex-wrap gap-1">
+        <button role="tab" tabindex="0" aria-selected="true" aria-controls="tab-po" onclick="switchTab('tab-po')" id="btn-tab-po" class="tab-btn flex-1 py-2.5 px-3 rounded-lg text-xs font-bold bg-[#14532D] text-white flex items-center justify-center gap-1.5 transition">
           <i data-lucide="shopping-cart" class="w-4 h-4"></i>
           <span>1. Next Order</span>
         </button>
-        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-chat" onclick="switchTab('tab-chat')" id="btn-tab-chat" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-chat" onclick="switchTab('tab-chat')" id="btn-tab-chat" class="tab-btn flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-[#4B5563] hover:bg-[#F7F8F5] flex items-center justify-center gap-1.5 transition">
           <i data-lucide="message-circle" class="w-4 h-4"></i>
           <span>2. AI Chatbot</span>
         </button>
-        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-inv" onclick="switchTab('tab-inv')" id="btn-tab-inv" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-inv" onclick="switchTab('tab-inv')" id="btn-tab-inv" class="tab-btn flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-[#4B5563] hover:bg-[#F7F8F5] flex items-center justify-center gap-1.5 transition">
           <i data-lucide="boxes" class="w-4 h-4"></i>
           <span>3. Stock &amp; Demand</span>
         </button>
-        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-exp" onclick="switchTab('tab-exp')" id="btn-tab-exp" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-exp" onclick="switchTab('tab-exp')" id="btn-tab-exp" class="tab-btn flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-[#4B5563] hover:bg-[#F7F8F5] flex items-center justify-center gap-1.5 transition">
           <i data-lucide="calendar-clock" class="w-4 h-4"></i>
           <span>4. Expiry &amp; Discounts</span>
         </button>
-        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-prof" onclick="switchTab('tab-prof')" id="btn-tab-prof" class="tab-btn flex-1 py-2.5 px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 flex items-center justify-center gap-1.5 transition">
+        <button role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-prof" onclick="switchTab('tab-prof')" id="btn-tab-prof" class="tab-btn flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold text-[#4B5563] hover:bg-[#F7F8F5] flex items-center justify-center gap-1.5 transition">
           <i data-lucide="coins" class="w-4 h-4"></i>
           <span>5. Profit &amp; Prices</span>
         </button>
